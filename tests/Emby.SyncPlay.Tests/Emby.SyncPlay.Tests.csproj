@@ -13,6 +13,8 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <!-- Emby request/response interfaces reference System.IO.Pipelines at runtime. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\Emby.SyncPlay\Emby.SyncPlay.csproj" />
   </ItemGroup>
 </Project>

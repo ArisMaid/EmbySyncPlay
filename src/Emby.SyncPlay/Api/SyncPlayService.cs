@@ -80,16 +80,14 @@ namespace Emby.SyncPlay.Api
             EnsureReady();
             var session = GetCurrentSession();
             var nowPlaying = session.NowPlayingItem;
-            if (nowPlaying == null || !long.TryParse(nowPlaying.Id, out var itemId))
-            {
-                throw new InvalidOperationException("请先播放一个视频，再创建同步房间。");
-            }
+            long itemId = 0;
+            if (nowPlaying != null) { long.TryParse(nowPlaying.Id, out itemId); }
 
             var playState = session.PlayState;
             return SyncPlayRuntime.Rooms.CreateRoom(
                 ToDescriptor(session),
                 itemId,
-                nowPlaying.Name,
+                nowPlaying?.Name,
                 request?.PositionTicks ?? playState?.PositionTicks ?? 0,
                 request?.IsPaused ?? playState?.IsPaused ?? false,
                 request?.Name);

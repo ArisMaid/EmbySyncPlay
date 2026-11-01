@@ -672,6 +672,30 @@ namespace Emby.SyncPlay.Tests
                 fixture.Manager.GetStatus(fixture.Guest.SessionId).Room.MediaTransitionState);
         }
 
+        [Fact]
+        public async Task EmptyRoomWaitsAndHostPlaybackLoadsMembers()
+        {
+            var fixture = new Fixture();
+            var created = fixture.Manager.CreateRoom(fixture.Host, 0, null, 999, false, "Waiting");
+            var joined = await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
+            Assert.Equal("AwaitingHostPlayback", joined.Room.MediaTransitionState);
+            Assert.Equal(0, joined.Room.PositionTicks);
+            Assert.Equal(0, joined.Room.TransitionDeadlineUnixMs);
+            Assert.Equal("Paused", joined.Room.State);
+            Assert.Empty(fixture.Sink.Commands.Select(x => x.Data).OfType<SyncPlayCommand>());
+            await fixture.Manager.HandlePlaybackStartedAsync(fixture.Guest.SessionId, 99, "Other", 0, false, "old", CancellationToken.None);
+            fixture.Manager.HandlePlaybackStopped(fixture.Guest.SessionId, 99, "old", false);
+            Assert.NotNull(fixture.Manager.GetStatus(fixture.Guest.SessionId));
+            fixture.Clock.Advance(TimeSpan.FromMinutes(6));
+            Assert.Equal(0, (await fixture.Manager.ProcessMediaTransitionTimeoutsAsync(CancellationToken.None)).RoomsClosed);
+            var start = await fixture.Manager.HandlePlaybackStartedAsync(fixture.Host.SessionId, 84, "New", 0, false, "host", CancellationToken.None);
+            Assert.Contains(fixture.Sink.Commands.Where(x => x.SessionId == fixture.Guest.SessionId).Select(x => x.Data).OfType<SyncPlayCommand>(), x => x.Kind == "Load" && x.ItemId == 84);
+            foreach(var token in new[]{created.MemberToken,joined.MemberToken})
+                await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope {MemberToken=token,MediaEpoch=start.MediaEpoch,ItemId=84,IsReady=true}, CancellationToken.None);
+            Assert.Equal("Playing", fixture.Manager.GetStatus(fixture.Host.SessionId).Room.State);
+            Assert.Equal("None", fixture.Manager.GetStatus(fixture.Host.SessionId).Room.MediaTransitionState);
+        }
+
         private sealed class Fixture
         {
             public Fixture()

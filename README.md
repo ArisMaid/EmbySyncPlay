@@ -5,6 +5,7 @@
 ## 功能
 
 - 3 位数字房间码，播放器 OSD 与顶栏原生风格入口
+- 可无片源创建或加入房间，等待房主播放后自动同步；空房间不触发五分钟选片超时，在线状态轮询维持活性，离线闲置仍按配置清理。
 - 全员同步播放、暂停和拖动，自动校时与漂移修正
 - 任一活跃成员缓冲时暂停全房，Ready 后统一恢复
 - 仅房主可切换全房媒体；普通成员切换时只退出自己
@@ -15,12 +16,12 @@
 
 从 [Releases](../../releases) 下载：
 
-- `EmbySyncPlay-1.5.8-amilys.zip`：推荐安装包，包含 DLL、Web 加载器和安装说明。
+- `EmbySyncPlay-1.5.9-amilys.zip`：推荐安装包，包含 DLL、Web 加载器和安装说明。
 - `Emby.SyncPlay.dll`：仅服务端组件，适用于已单独配置 Web 加载器的环境。
 
 Docker 用户也可直接构建：
 
-发布镜像（Linux amd64）：`ghcr.io/arismaid/embysyncplay:1.5.8`。
+发布镜像（Linux amd64）：`ghcr.io/arismaid/embysyncplay:1.5.9`。
 镜像基于 `amilys/embyserver:4.9.3.0`；现有服务器版本高于此版本时，不要直接降级并复用配置，优先安装插件包。
 
 ```powershell
@@ -42,4 +43,4 @@ node --test tests/client*.test.js
 
 ## 当前版本
 
-`1.5.8`
+`1.5.9`

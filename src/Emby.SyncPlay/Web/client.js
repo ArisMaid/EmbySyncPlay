@@ -85,7 +85,7 @@
         leave: "离开房间",
         close: "关闭房间",
         codePlaceholder: "输入 3 位数字房间码",
-        noPlayback: "请先播放一个视频，然后创建房间。",
+        noPlayback: "暂无片源，可先创建房间等待房主播放。",
         copied: "邀请链接已复制",
         copy: "复制邀请链接",
         holding: "成员正在缓冲，已为全房暂停",
@@ -123,7 +123,7 @@
         const link = document.createElement("link");
         link.id = "syncPlay-client-css";
         link.rel = "stylesheet";
-        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.8";
+        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.9";
         document.head.appendChild(link);
     }
 
@@ -823,7 +823,7 @@
             const countdown = deadline
                 ? " · " + Math.floor(remainingSeconds / 60) + ":" + String(remainingSeconds % 60).padStart(2, "0")
                 : "";
-            return { kind: "switching", icon: "&#xe042;", label: text.hostSwitching + countdown };
+            return { kind: "switching", icon: "&#xe042;", label: (Number(getValue(room, "ItemId", "itemId") || 0) ? text.hostSwitching : "等待房主播放片源") + countdown };
         }
         if (transitionState === "LoadingMembers") {
             const ready = Number(getValue(room, "ReadyMemberCount", "readyMemberCount") || 0);
@@ -855,7 +855,7 @@
                 '</div>',
                 '<div class="syncPlay-menuList">',
                 renderCreateRoomButton(),
-                '<p class="syncPlay-headerHint">创建前请先播放视频；加入已有房间无需提前播放。</p>',
+                '<p class="syncPlay-headerHint">可随时创建或加入房间；暂无片源时等待房主播放。</p>',
                 '  <label class="syncPlay-menuRow syncPlay-inputRow">',
                 '    <span class="syncPlay-menuLabel">房间码</span><input class="syncPlay-codeInput syncPlay-headerCodeInput" maxlength="3" inputmode="numeric" pattern="[0-9]{3}" autocomplete="off" spellcheck="false" aria-label="房间码" placeholder="3 位数字">',
                 '  </label>',
@@ -877,9 +877,9 @@
             '  <div class="syncPlay-menuHeaderEnd"><span class="syncPlay-menuHeaderState syncPlay-quality-' + quality.kind + '">' + escapeHtml(code) + '</span><button type="button" class="paper-icon-button-light syncPlay-closeButton syncPlay-headerCloseButton" aria-label="关闭"><i class="md-icon">&#xe5cd;</i></button></div>',
             '</div>',
             '<div class="syncPlay-menuList">',
-            '  <div class="syncPlay-menuRow syncPlay-menuRow-static"><div class="syncPlay-menuRowContent"><div class="syncPlay-menuLabel">当前媒体</div><div class="syncPlay-menuValue syncPlay-menuValue-ellipsis">' + escapeHtml(getValue(room, "ItemName", "itemName") || "媒体 " + getValue(room, "ItemId", "itemId")) + '</div></div></div>',
+            '  <div class="syncPlay-menuRow syncPlay-menuRow-static"><div class="syncPlay-menuRowContent"><div class="syncPlay-menuLabel">当前媒体</div><div class="syncPlay-menuValue syncPlay-menuValue-ellipsis">' + escapeHtml(getValue(room, "ItemName", "itemName") || "等待房主播放片源") + '</div></div></div>',
             '  <div class="syncPlay-menuRow syncPlay-menuRow-static"><div class="syncPlay-menuRowContent"><div class="syncPlay-menuLabel">房间状态</div><div class="syncPlay-menuValue syncPlay-quality syncPlay-quality-' + quality.kind + '"><span class="syncPlay-qualityDot"></span><span>' + quality.label + '</span></div></div></div>',
-            '  <button type="button" class="listItem listItem-autoactive listItemCursor listItem-hoverable actionSheetMenuItem actionSheetMenuItem-noicon syncPlay-menuRow syncPlay-menuButton syncPlay-headerOpenButton"><div class="listItem-content listItem-content-bg listItemContent-touchzoom listItem-border actionsheet-noborder syncPlay-menuRowContent"><div class="actionsheetListItemBody listItemBody listItemBody-noleftpadding listItemBody-1-lines syncPlay-menuLabel">进入播放</div><div class="listItemAside actionSheetItemAsideText secondaryText syncPlay-menuValue">' + formatPositionTicks(positionTicks) + '</div></div></button>',
+            '  <button type="button" class="listItem listItem-autoactive listItemCursor listItem-hoverable actionSheetMenuItem actionSheetMenuItem-noicon syncPlay-menuRow syncPlay-menuButton syncPlay-headerOpenButton"><div class="listItem-content listItem-content-bg listItemContent-touchzoom listItem-border actionsheet-noborder syncPlay-menuRowContent"><div class="actionsheetListItemBody listItemBody listItemBody-noleftpadding listItemBody-1-lines syncPlay-menuLabel">' + (Number(getValue(room, "ItemId", "itemId") || 0) ? "进入播放" : "等待房主播放") + '</div><div class="listItemAside actionSheetItemAsideText secondaryText syncPlay-menuValue">' + formatPositionTicks(positionTicks) + '</div></div></button>',
             '  <button type="button" class="listItem listItem-autoactive listItemCursor listItem-hoverable actionSheetMenuItem actionSheetMenuItem-noicon syncPlay-menuRow syncPlay-menuButton syncPlay-headerLeaveButton"><div class="listItem-content listItem-content-bg listItemContent-touchzoom listItem-border actionsheet-noborder syncPlay-menuRowContent"><div class="actionsheetListItemBody listItemBody listItemBody-noleftpadding listItemBody-1-lines syncPlay-menuLabel">离开房间</div><div class="listItemAside actionSheetItemAsideText secondaryText syncPlay-menuValue">退出</div></div></button>',
             '</div>',
             '<div class="syncPlay-message" role="status"></div>'
@@ -987,7 +987,7 @@
                 PositionTicks: video ? Math.round(video.currentTime * TICKS_PER_SECOND) : null,
                 IsPaused: video ? video.paused : null
             }));
-            state.activeParticipant = true;
+            state.activeParticipant = Number(getValue(state.room, "ItemId", "itemId") || 0) > 0;
             startRealtime();
         } catch (error) {
             showError(error);
@@ -1022,6 +1022,10 @@
 
     async function openRoomPlayback(room) {
         const itemId = Number(getValue(room, "ItemId", "itemId") || 0);
+        if (!itemId || getValue(room, "MediaTransitionState", "mediaTransitionState") === "AwaitingHostPlayback") {
+            setPanelMessage("已在房间中，等待房主播放片源。", false);
+            return;
+        }
         if (!itemId || !state.apiClient) {
             setPanelMessage("房间没有可播放的媒体。", true);
             return;
@@ -1686,6 +1690,7 @@
     }
 
     function reconcileRoomPlayback(room, previousRoom, source) {
+        if (getValue(room, "MediaTransitionState", "mediaTransitionState") === "AwaitingHostPlayback") { return; }
         const video = state.video;
         if (!video || !state.memberToken || isLocalSeekTransaction() || isLocalControlTransaction()) {
             return;
@@ -2353,7 +2358,36 @@
             options.data = JSON.stringify(body);
             options.contentType = "application/json";
         }
-        return state.apiClient.ajax(options);
+        try {
+            return await state.apiClient.ajax(options);
+        } catch (error) {
+            throw new Error(await getApiErrorMessage(error));
+        }
+    }
+
+    async function getApiErrorMessage(error) {
+        if (typeof error === "string") { return error; }
+        let data = error && error.responseJSON;
+        try {
+            if (!data && error && typeof error.clone === "function") {
+                data = await error.clone().json();
+            } else if (!data && error && error.responseText) {
+                data = JSON.parse(error.responseText);
+            }
+        } catch (_) { /* Proxies may return HTML instead of JSON. */ }
+        const status = data && (data.ResponseStatus || data.responseStatus);
+        const code = status && (status.ErrorCode || status.errorCode) || data && (data.ErrorCode || data.errorCode);
+        const message = status && (status.Message || status.message) || data && (data.Message || data.message);
+        if (code === "SyncPlayPlaybackRequired") {
+            return "当前浏览器尚无可用的播放会话。请先播放视频，等待画面加载后再创建房间；若已播放，请刷新播放器后重试。";
+        }
+        // Never surface server stacks, proxy HTML, or authentication details.
+        const httpStatus = Number(error && error.status || 0);
+        if (httpStatus >= 500) { return "服务器处理失败（HTTP " + httpStatus + "），请检查 Emby 日志。"; }
+        if (httpStatus === 401 || httpStatus === 403) { return "登录已失效或没有操作权限，请重新登录后重试。"; }
+        if (message && typeof message === "string" && message.length < 500 && !/[<>\r\n]/.test(message)) { return message; }
+        if (httpStatus) { return "请求失败（HTTP " + httpStatus + "），请稍后重试。"; }
+        return "无法连接 Emby 服务，请检查网络后重试。";
     }
 
     function setPanelMessage(message, isError) {
@@ -2412,8 +2446,8 @@
         let message = "操作失败，请稍后重试。";
         if (error && typeof error === "string") {
             message = error;
-        } else if (error && error.statusText) {
-            message = error.statusText;
+        } else if (error && error.message) {
+            message = error.message;
         }
         setPanelMessage(message, true);
     }

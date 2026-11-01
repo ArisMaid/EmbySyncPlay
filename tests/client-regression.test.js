@@ -20,6 +20,34 @@ function context(names, extra = {}) {
   return c;
 }
 
+test('API errors preserve playback guidance for fetch and legacy transports', async () => {
+  const c=context(['getApiErrorMessage']);
+  const data={ErrorCode:'SyncPlayPlaybackRequired',Message:'playback required'};
+  for (const error of [
+    {status:400,responseJSON:data},
+    {status:400,responseText:JSON.stringify(data)},
+    {status:400,clone:()=>({json:async()=>data})}
+  ]) assert.match(await c.getApiErrorMessage(error),/先播放视频/);
+  assert.match(await c.getApiErrorMessage({status:500,responseText:'<html>secret</html>'}),/HTTP 500/);
+  assert.doesNotMatch(await c.getApiErrorMessage({status:500,responseJSON:{Message:'secret stack'}}),/secret/);
+  assert.match(await c.getApiErrorMessage({status:401}),/重新登录/);
+  assert.match(await c.getApiErrorMessage({status:400,clone:()=>({json:async()=>{throw Error();}})}),/HTTP 400/);
+});
+
+test('API request error reaches visible message while successful payload is unchanged', async () => {
+  let displayed;
+  const data={MemberToken:'ok'};
+  const c=context(['apiRequest','getApiErrorMessage','showError'],{
+    state:{apiClient:{getUrl:p=>p,ajax:async()=>data}},
+    setPanelMessage:m=>displayed=m,console:{error:()=>{}}
+  });
+  assert.equal(await c.apiRequest('SyncPlay/Rooms','POST',{}),data);
+  c.state.apiClient.ajax=async()=>{throw {status:400,responseJSON:{ErrorCode:'SyncPlayPlaybackRequired'}};};
+  try {await c.apiRequest('SyncPlay/Rooms','POST',{});assert.fail('expected rejection');}
+  catch(e) {c.showError(e);}
+  assert.match(displayed,/先播放视频/);
+});
+
 test('create entry exists in header and player even when media title is unavailable', () => {
   const c=context(['renderCreateRoomButton','renderHeaderMenu','renderLobby'], {
     state:{room:null},text:{title:'同步房间',noPlayback:'请先播放视频'},
@@ -30,6 +58,15 @@ test('create entry exists in header and player even when media title is unavaila
     assert.ok(button);
     assert.doesNotMatch(button[0],/disabled/);
   }
+});
+
+test('empty room playback waits without a video or playback request', async () => {
+  let message;
+  const c=context(['openRoomPlayback','reconcileRoomPlayback'], {state:{},setPanelMessage:m=>message=m});
+  const room={ItemId:0,MediaTransitionState:'AwaitingHostPlayback'};
+  await c.openRoomPlayback(room);
+  c.reconcileRoomPlayback(room,null,'http');
+  assert.match(message,/等待房主/);
 });
 
 test('header create binding calls the existing creation handler', () => {

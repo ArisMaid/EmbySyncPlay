@@ -55,10 +55,8 @@ namespace Emby.SyncPlay.Core
             string roomName)
         {
             ValidateSession(session);
-            if (itemId <= 0)
-            {
-                throw new InvalidOperationException("Start playing a video before creating a room.");
-            }
+            var waiting = itemId <= 0;
+            if (waiting) { itemId = 0; positionTicks = 0; isPaused = true; }
 
             LeaveRoom(session.SessionId);
             var now = _clock.UtcNow;
@@ -75,7 +73,7 @@ namespace Emby.SyncPlay.Core
                 StateBeforeHold = isPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing,
                 Revision = 1,
                 MediaEpoch = 1,
-                MediaTransitionState = MediaTransitionState.None,
+                MediaTransitionState = waiting ? MediaTransitionState.AwaitingHostPlayback : MediaTransitionState.None,
                 CreatedAt = now,
                 LastActivityAt = now
             };
@@ -83,7 +81,9 @@ namespace Emby.SyncPlay.Core
             var member = CreateMember(session, isPaused);
             member.MediaEpoch = room.MediaEpoch;
             member.CurrentItemId = itemId;
-            member.IsMediaReady = true;
+            member.IsMediaReady = !waiting;
+            member.IsReady = !waiting;
+            member.IsActive = !waiting;
             room.Members[session.SessionId] = member;
             AddRoomWithUniqueCode(room);
 
@@ -118,18 +118,22 @@ namespace Emby.SyncPlay.Core
                 member.IsReady = false;
                 member.MediaEpoch = room.MediaEpoch;
                 member.CurrentItemId = room.ItemId;
-                member.IsMediaLoading = true;
+                member.IsMediaLoading = room.MediaTransitionState != MediaTransitionState.AwaitingHostPlayback;
                 member.IsMediaReady = false;
                 room.Members[session.SessionId] = member;
                 room.LastActivityAt = _clock.UtcNow;
                 room.Revision++;
                 RegisterMember(room, member);
 
-                playCommand = BuildCommand(room, "Load", session.SessionId, _clock.UnixTimeMilliseconds);
+                playCommand = room.ItemId > 0 && room.MediaTransitionState != MediaTransitionState.AwaitingHostPlayback
+                    ? BuildCommand(room, "Load", session.SessionId, _clock.UnixTimeMilliseconds) : null;
             }
 
-            await _commandSink.SendAsync(session.SessionId, "SyncPlayCommand", playCommand, cancellationToken)
-                .ConfigureAwait(false);
+            if (playCommand != null)
+            {
+                await _commandSink.SendAsync(session.SessionId, "SyncPlayCommand", playCommand, cancellationToken)
+                    .ConfigureAwait(false);
+            }
             await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
             return BuildJoinResult(room, member);
         }
@@ -163,6 +167,7 @@ namespace Emby.SyncPlay.Core
                     return null;
                 }
 
+                if (room.ItemId == 0) { room.LastActivityAt = _clock.UtcNow; }
                 return BuildJoinResult(room, member);
             }
         }
@@ -245,8 +250,10 @@ namespace Emby.SyncPlay.Core
 
                 var isCreator = string.Equals(room.CreatorSessionId, sessionId, StringComparison.OrdinalIgnoreCase);
                 var effectiveItemId = itemId > 0 ? itemId : member.CurrentItemId;
+                if (room.ItemId == 0) { return Result(true, false, false, "WaitingForHost", room.MediaEpoch); }
                 var isLateOldStop = effectiveItemId > 0 && effectiveItemId != room.ItemId &&
-                    (room.MediaTransitionState == MediaTransitionState.LoadingMembers || member.IsMediaLoading);
+                    (room.MediaTransitionState == MediaTransitionState.LoadingMembers ||
+                     room.MediaTransitionState == MediaTransitionState.AwaitingHostPlayback || member.IsMediaLoading);
                 var isStalePlaySession = !string.IsNullOrWhiteSpace(playSessionId) &&
                     !string.IsNullOrWhiteSpace(member.PlaySessionId) &&
                     !string.Equals(playSessionId, member.PlaySessionId, StringComparison.Ordinal);
@@ -346,6 +353,10 @@ namespace Emby.SyncPlay.Core
                 }
 
                 var isCreator = string.Equals(room.CreatorSessionId, sessionId, StringComparison.OrdinalIgnoreCase);
+                if (!isCreator && room.ItemId == 0)
+                {
+                    return Result(true, false, false, "WaitingForHost", room.MediaEpoch);
+                }
                 if (!isCreator && itemId != room.ItemId)
                 {
                     leaveViewer = true;
@@ -924,7 +935,8 @@ namespace Emby.SyncPlay.Core
             List<string> releaseSessionIds = null;
             lock (room.Gate)
             {
-                if ((envelope.MediaEpoch > 0 && envelope.MediaEpoch != room.MediaEpoch) ||
+                if (room.ItemId <= 0 || room.MediaTransitionState == MediaTransitionState.AwaitingHostPlayback ||
+                    (envelope.MediaEpoch > 0 && envelope.MediaEpoch != room.MediaEpoch) ||
                     (envelope.ItemId > 0 && envelope.ItemId != room.ItemId))
                 {
                     return false;
@@ -1278,7 +1290,8 @@ namespace Emby.SyncPlay.Core
 
         private static bool IsEnvelopeForCurrentMedia(SyncPlayRoom room, SyncPlaySocketEnvelope envelope)
         {
-            return (envelope.MediaEpoch <= 0 || envelope.MediaEpoch == room.MediaEpoch) &&
+            return room.ItemId > 0 && room.MediaTransitionState != MediaTransitionState.AwaitingHostPlayback &&
+                (envelope.MediaEpoch <= 0 || envelope.MediaEpoch == room.MediaEpoch) &&
                 (envelope.ItemId <= 0 || envelope.ItemId == room.ItemId);
         }
 
