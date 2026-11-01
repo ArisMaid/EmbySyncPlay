@@ -123,7 +123,7 @@
         const link = document.createElement("link");
         link.id = "syncPlay-client-css";
         link.rel = "stylesheet";
-        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.7";
+        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.8";
         document.head.appendChild(link);
     }
 
@@ -742,9 +742,7 @@
             '  <div class="syncPlay-menuRow syncPlay-menuRow-static">',
             '    <div class="syncPlay-menuRowContent"><div class="syncPlay-menuLabel">当前媒体</div><div class="syncPlay-menuValue syncPlay-menuValue-ellipsis" title="' + escapeHtml(mediaName || text.noPlayback) + '">' + escapeHtml(mediaName || "未检测到") + '</div></div>',
             '  </div>',
-            '  <button type="button" class="listItem listItem-autoactive listItemCursor listItem-hoverable actionSheetMenuItem actionSheetMenuItem-noicon syncPlay-menuRow syncPlay-menuButton syncPlay-createButton" ' + (mediaName ? "" : "disabled") + '>',
-            '    <div class="listItem-content listItem-content-bg listItemContent-touchzoom listItem-border actionsheet-noborder syncPlay-menuRowContent"><div class="actionsheetListItemBody listItemBody listItemBody-noleftpadding listItemBody-1-lines syncPlay-menuLabel">创建房间</div><div class="listItemAside actionSheetItemAsideText secondaryText syncPlay-menuValue">开始同步</div></div>',
-            '  </button>',
+            renderCreateRoomButton(),
             '  <label class="syncPlay-menuRow syncPlay-inputRow">',
             '    <span class="syncPlay-menuLabel">房间码</span><input class="syncPlay-codeInput" maxlength="3" inputmode="numeric" pattern="[0-9]{3}" autocomplete="off" spellcheck="false" aria-label="房间码" placeholder="3 位数字" value="' + escapeHtml(pendingCode || "") + '">',
             '  </label>',
@@ -841,15 +839,23 @@
         return null;
     }
 
+    function renderCreateRoomButton() {
+        // Display titles are not proof of a playable session; the server validates creation.
+        return '<button type="button" class="listItem listItem-autoactive listItemCursor listItem-hoverable actionSheetMenuItem actionSheetMenuItem-noicon syncPlay-menuRow syncPlay-menuButton syncPlay-createButton">' +
+            '<div class="listItem-content listItem-content-bg listItemContent-touchzoom listItem-border actionsheet-noborder syncPlay-menuRowContent"><div class="actionsheetListItemBody listItemBody listItemBody-noleftpadding listItemBody-1-lines syncPlay-menuLabel">创建房间</div><div class="listItemAside actionSheetItemAsideText secondaryText syncPlay-menuValue">同步当前播放</div></div></button>';
+    }
+
     function renderHeaderMenu() {
         const room = state.room;
         if (!room) {
             return [
                 '<div class="syncPlay-menuHeader">',
-                '  <h2 class="syncPlay-menuTitle">快速加入</h2>',
+                '  <h2 class="syncPlay-menuTitle">同步房间</h2>',
                 '  <div class="syncPlay-menuHeaderEnd"><span class="syncPlay-menuHeaderState">多人同步</span><button type="button" class="paper-icon-button-light syncPlay-closeButton syncPlay-headerCloseButton" aria-label="关闭"><i class="md-icon">&#xe5cd;</i></button></div>',
                 '</div>',
                 '<div class="syncPlay-menuList">',
+                renderCreateRoomButton(),
+                '<p class="syncPlay-headerHint">创建前请先播放视频；加入已有房间无需提前播放。</p>',
                 '  <label class="syncPlay-menuRow syncPlay-inputRow">',
                 '    <span class="syncPlay-menuLabel">房间码</span><input class="syncPlay-codeInput syncPlay-headerCodeInput" maxlength="3" inputmode="numeric" pattern="[0-9]{3}" autocomplete="off" spellcheck="false" aria-label="房间码" placeholder="3 位数字">',
                 '  </label>',
@@ -881,6 +887,7 @@
     }
 
     function bindHeaderActions(panel) {
+        bindClick(panel, ".syncPlay-createButton", createRoom);
         bindClick(panel, ".syncPlay-headerCloseButton", closeHeaderMenu);
         bindClick(panel, ".syncPlay-headerJoinButton", function (source) {
             const input = panel.querySelector(".syncPlay-headerCodeInput");

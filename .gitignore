@@ -3,6 +3,7 @@
 .vs/
 .idea/
 dist/
+项目文档/工程决策看板.html
 config/
 output/playwright/
 .playwright-cli/

@@ -16,9 +16,46 @@ function extract(name) {
 function context(names, extra = {}) {
   const c = vm.createContext({state: {}, getValue: (o,a,b) => o && (o[a] ?? o[b]),
     performance: {now: () => 10000}, Date, Promise, console, ...extra});
-  for(const name of names) vm.runInContext(extract(name), c);
+  for(const name of names) vm.runInContext((source.includes('async function ' + name + '(') ? 'async ' : '') + extract(name), c);
   return c;
 }
+
+test('create entry exists in header and player even when media title is unavailable', () => {
+  const c=context(['renderCreateRoomButton','renderHeaderMenu','renderLobby'], {
+    state:{room:null},text:{title:'同步房间',noPlayback:'请先播放视频'},
+    getInviteCode:()=>'',getCurrentMediaName:()=>'',escapeHtml:s=>s
+  });
+  for(const markup of [c.renderHeaderMenu(),c.renderLobby()]) {
+    const button=markup.match(/<button[^>]*syncPlay-createButton[^>]*>/);
+    assert.ok(button);
+    assert.doesNotMatch(button[0],/disabled/);
+  }
+});
+
+test('header create binding calls the existing creation handler', () => {
+  const bindings=new Map();
+  const create=()=>{};
+  const c=context(['bindHeaderActions'],{bindClick:(p,s,fn)=>bindings.set(s,fn),
+    createRoom:create,closeHeaderMenu:()=>{}});
+  c.bindHeaderActions({querySelector:()=>null});
+  assert.equal(bindings.get('.syncPlay-createButton'),create);
+});
+
+test('create request uses current playback and always clears pending on success or failure', async () => {
+  const pending=[];let request,joined,started=0,error;
+  const c=context(['createRoom'],{state:{video:{currentTime:12,paused:true}},TICKS_PER_SECOND:10000000,
+    setActionPending:(s,v)=>pending.push(v),setPanelMessage:()=>{},
+    apiRequest:async (...args)=>{request=args;return {MemberToken:'new'};},
+    applyJoinResult:r=>joined=r,startRealtime:()=>started++,showError:e=>error=e});
+  await c.createRoom({});
+  assert.equal(request[0],'SyncPlay/Rooms');assert.equal(request[1],'POST');
+  assert.equal(request[2].PositionTicks,120000000);assert.equal(request[2].IsPaused,true);
+  assert.equal(joined.MemberToken,'new');assert.equal(started,1);
+  c.state.video=null;c.apiRequest=async()=>{throw new Error('请先播放视频');};
+  await c.createRoom({});
+  assert.equal(error.message,'请先播放视频');assert.equal(started,1);
+  assert.deepEqual(pending,[true,false,true,false]);
+});
 test('regression: old video cannot report new media ready', async () => {
   let sent;
   const c = context(['sendMediaReady','getEventItemId','isVideoReady','isExpectedMedia'], {
