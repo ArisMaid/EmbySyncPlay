@@ -11,6 +11,7 @@ namespace Emby.SyncPlay.Tests
 {
     public sealed class RoomManagerTests
     {
+        private long _stateSequence;
         [Fact]
         public void CreateRoom_BindsMediaAndCreator()
         {
@@ -120,8 +121,7 @@ namespace Emby.SyncPlay.Tests
             var before = fixture.Manager.GetStatus(fixture.Guest.SessionId).Room;
             Assert.True(before.Members.Single(member => !member.IsCreator).IsMediaLoading);
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 MediaEpoch = before.MediaEpoch,
                 ItemId = before.ItemId,
@@ -146,8 +146,7 @@ namespace Emby.SyncPlay.Tests
             var created = fixture.CreateRoom();
             var joined = await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
 
-            var accepted = await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            var accepted = await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope {
                 MemberToken = joined.MemberToken,
                 ClientInstanceId = "page-control",
                 ClientSequence = 1,
@@ -175,8 +174,7 @@ namespace Emby.SyncPlay.Tests
             var created = fixture.CreateRoom();
             var joined = await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope {
                 MemberToken = joined.MemberToken,
                 ClientInstanceId = "page-a",
                 ClientSequence = 25,
@@ -188,8 +186,7 @@ namespace Emby.SyncPlay.Tests
                 PositionTicks = TimeSpan.FromSeconds(4).Ticks
             }, CancellationToken.None);
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope {
                 MemberToken = joined.MemberToken,
                 ClientInstanceId = "page-b",
                 ClientSequence = 1,
@@ -214,8 +211,7 @@ namespace Emby.SyncPlay.Tests
             var joined = await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42,
                 MemberToken = created.MemberToken,
                 ClientSequence = 2,
                 EventId = "latest",
@@ -223,8 +219,7 @@ namespace Emby.SyncPlay.Tests
                 PositionTicks = TimeSpan.FromSeconds(20).Ticks,
                 IsPaused = true
             }, CancellationToken.None);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42,
                 MemberToken = created.MemberToken,
                 ClientSequence = 1,
                 EventId = "stale",
@@ -252,8 +247,7 @@ namespace Emby.SyncPlay.Tests
             await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42,
                 MemberToken = created.MemberToken,
                 ClientSequence = 1,
                 IsActive = true,
@@ -263,8 +257,7 @@ namespace Emby.SyncPlay.Tests
             }, CancellationToken.None);
 
             fixture.Clock.Advance(TimeSpan.FromMilliseconds(120));
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42,
                 MemberToken = created.MemberToken,
                 ClientSequence = 2,
                 EventId = "seek-with-transit",
@@ -290,8 +283,7 @@ namespace Emby.SyncPlay.Tests
             await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayControl", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42,
                 MemberToken = created.MemberToken,
                 ClientSequence = 1,
                 EventId = "paused-seek",
@@ -318,8 +310,7 @@ namespace Emby.SyncPlay.Tests
             var joined = await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayBuffering", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayBuffering", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42, ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 IsActive = true,
                 IsBuffering = true,
@@ -329,8 +320,7 @@ namespace Emby.SyncPlay.Tests
             Assert.Equal("Holding", fixture.Manager.GetStatus(fixture.Host.SessionId).Room.State);
             Assert.Contains(fixture.Sink.Commands.Select(item => item.Data).OfType<SyncPlayCommand>(), command => command.Kind == "Hold");
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayBuffering", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayBuffering", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42, ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 IsActive = true,
                 IsBuffering = false,
@@ -350,8 +340,7 @@ namespace Emby.SyncPlay.Tests
             var created = fixture.CreateRoom();
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope { MediaEpoch = 1, ItemId = 42, ClientSequence = ++_stateSequence,
                 MemberToken = created.MemberToken,
                 IsActive = true,
                 IsReady = true,
@@ -379,7 +368,7 @@ namespace Emby.SyncPlay.Tests
             var created = fixture.CreateRoom();
             await fixture.Manager.JoinRoomAsync(created.Room.Code, fixture.Guest, CancellationToken.None);
 
-            Assert.False(fixture.Manager.HandlePlaybackStopped(fixture.Guest.SessionId));
+            Assert.False(fixture.Manager.HandlePlaybackStopped(fixture.Guest.SessionId, 0, null, false).Handled);
             Assert.Equal(2, fixture.Manager.GetRoom(created.Room.Code, fixture.Host.SessionId).MemberCount);
         }
 
@@ -493,15 +482,13 @@ namespace Emby.SyncPlay.Tests
                 fixture.Host.SessionId, 84, "Episode 2", 0, false, "host-new", CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = created.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84,
                 PlaySessionId = "host-new"
             }, CancellationToken.None);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84,
@@ -528,14 +515,12 @@ namespace Emby.SyncPlay.Tests
                 fixture.Host.SessionId, 84, "Episode 2", 0, false, "host-new", CancellationToken.None);
             fixture.Sink.Commands.Clear();
 
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = created.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84
             }, CancellationToken.None);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayHeartbeat", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84,
@@ -560,8 +545,7 @@ namespace Emby.SyncPlay.Tests
             fixture.Manager.HandlePlaybackStopped(fixture.Host.SessionId, 42, "host-old", false);
             var started = await fixture.Manager.HandlePlaybackStartedAsync(
                 fixture.Host.SessionId, 84, "Episode 2", 0, false, "host-new", CancellationToken.None);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = created.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84
@@ -584,8 +568,7 @@ namespace Emby.SyncPlay.Tests
             fixture.Sink.Commands.Clear();
             await fixture.Manager.HandlePlaybackStartedAsync(
                 fixture.Guest.SessionId, 84, "Episode 2", 0, true, "guest-new", CancellationToken.None);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 MediaEpoch = started.MediaEpoch,
                 ItemId = 84
@@ -638,8 +621,7 @@ namespace Emby.SyncPlay.Tests
                 fixture.Host.SessionId, 84, "Episode 2", 0, false, "host-new", CancellationToken.None);
 
             var oldStop = fixture.Manager.HandlePlaybackStopped(fixture.Guest.SessionId, 42, "guest-old", false);
-            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope
-            {
+            await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,
                 MemberToken = joined.MemberToken,
                 MediaEpoch = started.MediaEpoch - 1,
                 ItemId = 42
@@ -691,7 +673,7 @@ namespace Emby.SyncPlay.Tests
             var start = await fixture.Manager.HandlePlaybackStartedAsync(fixture.Host.SessionId, 84, "New", 0, false, "host", CancellationToken.None);
             Assert.Contains(fixture.Sink.Commands.Where(x => x.SessionId == fixture.Guest.SessionId).Select(x => x.Data).OfType<SyncPlayCommand>(), x => x.Kind == "Load" && x.ItemId == 84);
             foreach(var token in new[]{created.MemberToken,joined.MemberToken})
-                await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope {MemberToken=token,MediaEpoch=start.MediaEpoch,ItemId=84,IsReady=true}, CancellationToken.None);
+                await fixture.Manager.ProcessSocketMessageAsync("SyncPlayMediaReady", new SyncPlaySocketEnvelope { ClientSequence = ++_stateSequence,MemberToken=token,MediaEpoch=start.MediaEpoch,ItemId=84,IsReady=true}, CancellationToken.None);
             Assert.Equal("Playing", fixture.Manager.GetStatus(fixture.Host.SessionId).Room.State);
             Assert.Equal("None", fixture.Manager.GetStatus(fixture.Host.SessionId).Room.MediaTransitionState);
         }

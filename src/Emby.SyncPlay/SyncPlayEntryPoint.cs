@@ -7,7 +7,6 @@ using MediaBrowser.Controller.Net;
 using MediaBrowser.Controller.Plugins;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Logging;
-using MediaBrowser.Model.Serialization;
 
 namespace Emby.SyncPlay
 {
@@ -22,7 +21,6 @@ namespace Emby.SyncPlay
         public SyncPlayEntryPoint(
             ISessionManager sessionManager,
             IAuthorizationContext authorizationContext,
-            IJsonSerializer jsonSerializer,
             ILogManager logManager)
         {
             _sessionManager = sessionManager;
@@ -30,8 +28,6 @@ namespace Emby.SyncPlay
 
             SyncPlayRuntime.Sessions = sessionManager;
             SyncPlayRuntime.Authorization = authorizationContext;
-            SyncPlayRuntime.Json = jsonSerializer;
-            SyncPlayRuntime.Logger = _logger;
             SyncPlayRuntime.Rooms = new RoomManager(
                 new SystemSyncPlayClock(),
                 new EmbyCommandSink(sessionManager, _logger),

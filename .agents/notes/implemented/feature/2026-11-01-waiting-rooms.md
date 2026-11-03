@@ -10,6 +10,8 @@ Status: implemented
 
 复用 AwaitingHostPlayback：空房间 ItemId=0、进度为零、暂停且无选片倒计时；加入不发送 Load，不操纵成员现有播放器。房主 PlaybackStart 绑定媒体并复用加载屏障，普通成员自己的播放不能抢占房间。等待期间状态轮询维持房间活性，离线后仍按既有闲置策略清理。[入口笔记](../bug-fix/2026-11-01-create-room-entry.md)的可见入口继续有效；[错误笔记](../bug-fix/2026-11-01-create-room-errors.md)的无媒体拒绝规则被本篇取代，安全错误解析保留。
 
+媒体加载、心跳和旧任务失效的当前契约见[同步成员生命周期](../bug-fix/2026-11-03-sync-lifecycle.md)，本篇等待行为不变。
+
 ## Alternatives considered
 
 新增 Waiting 枚举语义独立，但需重复已有选片状态分支；复用 AwaitingHostPlayback 并显式区分空媒体，降低状态机改动。创建时绑定任意客户端指定媒体可省去服务端播放事件，但绕开现有权限与媒体确认边界，不采用。

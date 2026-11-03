@@ -25,13 +25,11 @@
         expectedItemId: 0,
         playbackManager: null,
         playbackManagerPromise: null,
-        mediaFallbackTimer: null,
         transitionTicker: null,
         clientSequence: 0,
         clientInstanceId: null,
         clockOffsetMs: 0,
         clockSamples: [],
-        clockRequests: new Map(),
         video: null,
         videoCleanup: null,
         suppressUntil: 0,
@@ -55,9 +53,15 @@
         contentRenderPendingWhileInteracting: false,
         surfaceActionPending: 0,
         heartbeatTimer: null,
-        clockTimer: null,
         statusTimer: null,
         statusPollInFlight: false,
+        heartbeatInFlight: false,
+        lastHttpStateAt: -Infinity,
+        retryAt: 0,
+        transportFailures: 0,
+        commandTimer: null,
+        mediaLoadRequest: null,
+        membershipActionPending: false,
         statusPollFailures: 0,
         pendingCommand: null,
         lastLoadCommand: null,
@@ -67,12 +71,12 @@
         localSeekDeadline: 0,
         seekCommitUntil: 0,
         localControlUntil: 0,
+        localControlId: null,
         programmaticSeekTarget: null,
         programmaticSeekUntil: 0,
         originalPlaybackRate: 1,
         nudgeTimer: null,
         connectionOnline: true,
-        websocketOnline: false,
         activeParticipant: false,
         mutationObserver: null,
         observerFrame: null
@@ -123,26 +127,12 @@
         const link = document.createElement("link");
         link.id = "syncPlay-client-css";
         link.rel = "stylesheet";
-        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.9";
+        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.10";
         document.head.appendChild(link);
     }
 
     function bindApiEvents() {
         window.Events.on(state.apiClient, "message", onServerMessage);
-        window.Events.on(state.apiClient, "websocketopen", function () {
-            state.websocketOnline = true;
-            state.connectionOnline = true;
-            renderAll();
-            if (state.memberToken) {
-                runInitialClockSync();
-            }
-        });
-        window.Events.on(state.apiClient, "websocketclose", function () {
-            // The plugin events use HTTP.  A missing Emby WebSocket must not
-            // disable the HTTP polling/control fallback used by NAS proxies.
-            state.websocketOnline = false;
-            renderAll();
-        });
     }
 
     function eventPathContains(event, selector) {
@@ -891,7 +881,7 @@
         bindClick(panel, ".syncPlay-headerCloseButton", closeHeaderMenu);
         bindClick(panel, ".syncPlay-headerJoinButton", function (source) {
             const input = panel.querySelector(".syncPlay-headerCodeInput");
-            joinRoom(input ? input.value : "", { openPlayback: true }, source);
+            joinRoom(input ? input.value : "", source);
         });
         bindClick(panel, ".syncPlay-headerOpenButton", function () {
             openRoomPlayback(state.room);
@@ -907,7 +897,7 @@
             });
             input.addEventListener("keydown", function (event) {
                 if (event.key === "Enter") {
-                    joinRoom(input.value, { openPlayback: true }, panel.querySelector(".syncPlay-headerJoinButton"));
+                    joinRoom(input.value, panel.querySelector(".syncPlay-headerJoinButton"));
                 }
             });
         }
@@ -918,7 +908,7 @@
         bindClick(panel, ".syncPlay-createButton", createRoom);
         bindClick(panel, ".syncPlay-joinButton", function (source) {
             const input = panel.querySelector(".syncPlay-codeInput");
-            joinRoom(input ? input.value : "", null, source);
+            joinRoom(input ? input.value : "", source);
         });
         bindClick(panel, ".syncPlay-leaveButton", leaveRoom);
         bindClick(panel, ".syncPlay-closeRoomButton", closeRoom);
@@ -930,7 +920,7 @@
             });
             input.addEventListener("keydown", function (event) {
                 if (event.key === "Enter") {
-                    joinRoom(input.value, null, panel.querySelector(".syncPlay-joinButton"));
+                    joinRoom(input.value, panel.querySelector(".syncPlay-joinButton"));
                 }
             });
         }
@@ -979,6 +969,8 @@
     }
 
     async function createRoom(source) {
+        if (state.membershipActionPending) { return; }
+        state.membershipActionPending = true;
         setActionPending(source, true);
         setPanelMessage("正在创建房间…");
         try {
@@ -992,16 +984,19 @@
         } catch (error) {
             showError(error);
         } finally {
+            state.membershipActionPending = false;
             setActionPending(source, false);
         }
     }
 
-    async function joinRoom(code, options, source) {
+    async function joinRoom(code, source) {
+        if (state.membershipActionPending) { return; }
         code = String(code || "").trim();
         if (!/^[0-9]{3}$/.test(code)) {
             setPanelMessage("请输入完整的 3 位数字房间码。", true);
             return;
         }
+        state.membershipActionPending = true;
         setActionPending(source, true);
         setPanelMessage(text.joining);
         try {
@@ -1010,12 +1005,11 @@
             state.activeParticipant = false;
             clearInviteFragment();
             startRealtime();
-            if (options && options.openPlayback) {
-                await openRoomPlayback(getValue(result, "Room", "room"));
-            }
+            await openRoomPlayback(state.room);
         } catch (error) {
             showError(error);
         } finally {
+            state.membershipActionPending = false;
             setActionPending(source, false);
         }
     }
@@ -1026,79 +1020,9 @@
             setPanelMessage("已在房间中，等待房主播放片源。", false);
             return;
         }
-        if (!itemId || !state.apiClient) {
-            setPanelMessage("房间没有可播放的媒体。", true);
-            return;
-        }
-
-        const serverId = state.apiClient.serverId();
-        const positionTicks = getRoomTargetTicks(room);
-        const roomPositionTicks = Math.max(0, Math.round(Number(getValue(room, "PositionTicks", "positionTicks") || 0)));
-        const roomReferenceUnixMs = Number(getValue(room, "ReferenceUnixMs", "referenceUnixMs") || serverNow());
-        const roomState = getValue(room, "State", "state") || "Paused";
-        const loadCommand = {
-            Kind: "Load",
-            ItemId: itemId,
-            MediaEpoch: Number(getValue(room, "MediaEpoch", "mediaEpoch") || state.mediaEpoch),
-            RoomRevision: Number(getValue(room, "Revision", "revision") || 0),
-            PositionTicks: roomPositionTicks,
-            ReferenceUnixMs: roomReferenceUnixMs,
-            State: roomState
-        };
-        if (rememberLoadCommand(loadCommand)) {
-            state.pendingCommand = loadCommand;
-        } else if (!state.pendingCommand) {
-            state.pendingCommand = state.lastLoadCommand;
-        }
+        if (!matchesMembership(room)) { return; }
         closeHeaderMenu(false);
-
-        try {
-            const currentItemId = getCurrentItemId();
-            if (state.video && currentItemId && currentItemId === itemId) {
-                // A server Load can arrive while the join request is still
-                // resolving. Replaying the same item would reset its source and
-                // reintroduce a seek offset.
-                const activeLoad = state.pendingCommand || state.lastLoadCommand || loadCommand;
-                state.pendingCommand = null;
-                executeCommand(state.video, activeLoad);
-                return;
-            }
-            const item = await state.apiClient.getItem(state.apiClient.getCurrentUserId(), String(itemId));
-            const playbackManager = await getPlaybackManager();
-            if (!playbackManager || !playbackManager.play) {
-                throw new Error("Emby playback modules are unavailable.");
-            }
-            await playbackManager.play({
-                items: [item],
-                startPositionTicks: positionTicks,
-                fullscreen: true,
-                enableRemotePlayers: false
-            });
-        } catch (error) {
-            console.warn("[SyncPlay] Falling back to item page playback", error);
-            navigateToRoomMediaFallback(itemId, serverId);
-        }
-    }
-
-    function navigateToRoomMediaFallback(itemId, serverId) {
-        window.location.hash = "#!/item?id=" + encodeURIComponent(itemId) +
-            "&serverId=" + encodeURIComponent(serverId) + "&context=syncplay";
-        const deadline = Date.now() + 12000;
-        const tryPlay = function () {
-            const button = document.querySelector(
-                ".itemView:not(.hide) .btnResume:not(.hide), .itemView:not(.hide) .btnPlay:not(.hide)"
-            );
-            if (button) {
-                button.click();
-                return;
-            }
-            if (Date.now() < deadline) {
-                window.setTimeout(tryPlay, 150);
-            } else {
-                showError("已打开媒体页面，但无法自动开始播放。请手动点击播放。");
-            }
-        };
-        window.setTimeout(tryPlay, 150);
+        return applyCommand(buildRoomCommand(room, "Load"));
     }
 
     function getRoomTargetTicks(room) {
@@ -1121,24 +1045,31 @@
     }
 
     async function leaveRoom() {
+        if (state.membershipActionPending || !state.memberToken) { return; }
+        const token = state.memberToken;
+        state.membershipActionPending = true;
+        clearRoomState();
         try {
-            await apiRequest("SyncPlay/Rooms/Leave", "POST", {});
+            await apiRequest("SyncPlay/Rooms/Leave", "POST", { MemberToken: token });
         } catch (error) {
             showError(error);
+        } finally {
+            state.membershipActionPending = false;
         }
-        clearRoomState();
     }
 
     async function closeRoom() {
         const code = state.room && getValue(state.room, "Code", "code");
-        if (!code) {
-            return;
-        }
+        const token = state.memberToken;
+        if (!code || state.membershipActionPending) { return; }
+        state.membershipActionPending = true;
         try {
-            await apiRequest("SyncPlay/Rooms/" + encodeURIComponent(code), "DELETE");
-            clearRoomState();
+            await apiRequest("SyncPlay/Rooms/" + encodeURIComponent(code), "DELETE", { MemberToken: token });
+            if (state.memberToken === token) { clearRoomState(); }
         } catch (error) {
             showError(error);
+        } finally {
+            state.membershipActionPending = false;
         }
     }
 
@@ -1148,7 +1079,11 @@
             return;
         }
         const url = window.location.origin + window.location.pathname + "#syncplay=" + encodeURIComponent(code);
-        navigator.clipboard.writeText(url).then(function () {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+            setPanelMessage(url);
+            return;
+        }
+        Promise.resolve().then(function () { return navigator.clipboard.writeText(url); }).then(function () {
             setPanelMessage(text.copied);
         }).catch(function () {
             setPanelMessage(url);
@@ -1161,6 +1096,7 @@
             if (result && getValue(result, "Room", "room")) {
                 applyJoinResult(result);
                 startRealtime();
+                if (!isExpectedMedia(state.video)) { await openRoomPlayback(state.room); }
             }
         } catch (error) {
             console.debug("[SyncPlay] No active room", error);
@@ -1180,12 +1116,22 @@
         state.softDriftMs = Number(getValue(result, "SoftDriftThresholdMs", "softDriftThresholdMs") || 80);
         state.hardDriftMs = Number(getValue(result, "HardDriftThresholdMs", "hardDriftThresholdMs") || 500);
         state.readyBufferSeconds = Number(getValue(result, "ReadyBufferSeconds", "readyBufferSeconds") || 2);
-        applyRoomState(getValue(result, "Room", "room"));
+        const room = getValue(result, "Room", "room");
+        if (room) {
+            const initial = !state.room;
+            if (initial) { state.room = Object.assign({}, room, { MemberToken: nextToken }); }
+            applyRoomState(Object.assign({}, room, { MemberToken: nextToken }), initial ? "joined" : "http");
+        }
     }
 
     function clearRoomState() {
         state.room = null;
         state.memberToken = null;
+        state.mediaLoadRequest = null;
+        window.clearTimeout(state.commandTimer);
+        state.commandTimer = null;
+        state.clockSamples = [];
+        state.clockOffsetMs = 0;
         state.clientSequence = 0;
         state.activeParticipant = false;
         state.mediaEpoch = 0;
@@ -1201,11 +1147,10 @@
         state.localSeekDeadline = 0;
         state.seekCommitUntil = 0;
         state.localControlUntil = 0;
+        state.localControlId = null;
         state.clientInstanceId = null;
         state.programmaticSeekTarget = null;
         state.programmaticSeekUntil = 0;
-        window.clearTimeout(state.mediaFallbackTimer);
-        state.mediaFallbackTimer = null;
         window.clearInterval(state.transitionTicker);
         state.transitionTicker = null;
         stopRealtime();
@@ -1230,31 +1175,31 @@
             return;
         }
         state.heartbeatTimer = window.setInterval(sendHeartbeat, Math.max(100, state.heartbeatIntervalMs));
-        state.clockTimer = window.setInterval(sendClockPing, 5000);
         state.statusTimer = window.setInterval(
             pollRoomState,
-            Math.max(500, state.heartbeatIntervalMs * 2)
+            Math.max(1000, state.heartbeatIntervalMs * 2)
         );
-        runInitialClockSync();
         sendHeartbeat();
         pollRoomState();
     }
 
     function stopRealtime() {
         window.clearInterval(state.heartbeatTimer);
-        window.clearInterval(state.clockTimer);
         window.clearInterval(state.statusTimer);
         state.heartbeatTimer = null;
-        state.clockTimer = null;
         state.statusTimer = null;
         state.statusPollInFlight = false;
         state.statusPollFailures = 0;
-        state.clockRequests.clear();
+        state.heartbeatInFlight = false;
+        state.lastHttpStateAt = -Infinity;
+        state.retryAt = 0;
+        state.transportFailures = 0;
     }
 
     async function pollRoomState() {
         const token = state.memberToken;
-        if (!token || state.statusPollInFlight) {
+        if (!token || state.statusPollInFlight || performance.now() < state.retryAt ||
+            performance.now() - state.lastHttpStateAt < 1500) {
             return;
         }
 
@@ -1276,58 +1221,44 @@
                 return;
             }
 
+            if (getValue(result, "MemberToken", "memberToken") !== token) {
+                clearRoomState();
+                showNotice("同步会话已在其他页面更新，请重新加入房间。", true);
+                return;
+            }
             state.statusPollFailures = 0;
             state.connectionOnline = true;
             const receivedUnix = Date.now();
             const rtt = Math.max(0, Math.round(performance.now() - startedMono));
-            const serverReference = Number(getValue(room, "ReferenceUnixMs", "referenceUnixMs") || 0);
+            const serverReference = Number(getValue(room, "ServerUnixMs", "serverUnixMs") || 0);
             if (serverReference > 0) {
                 recordClockSample(rtt, serverReference - ((startedUnix + receivedUnix) / 2));
             }
+            state.lastHttpStateAt = performance.now();
+            state.retryAt = 0;
+            state.transportFailures = 0;
             applyRoomState(room, "http");
         } catch (error) {
             if (token !== state.memberToken) {
                 return;
             }
             state.statusPollFailures += 1;
-            state.connectionOnline = false;
+            markTransportFailure();
             console.warn("[SyncPlay] HTTP room-state poll failed", error);
             renderAll();
         } finally {
-            state.statusPollInFlight = false;
+            if (state.memberToken === token) { state.statusPollInFlight = false; }
         }
-    }
-
-    function runInitialClockSync() {
-        for (let index = 0; index < 5; index += 1) {
-            window.setTimeout(sendClockPing, index * 120);
-        }
-    }
-
-    function sendClockPing() {
-        if (!state.memberToken) {
-            return;
-        }
-        const eventId = createEventId();
-        state.clockRequests.set(eventId, { mono: performance.now(), unix: Date.now() });
-        sendSocket("SyncPlayClockPing", {
-            EventId: eventId,
-            ClientUnixMs: Date.now(),
-            ClientMonotonicMs: Math.round(performance.now())
-        });
     }
 
     function sendHeartbeat() {
         const video = state.video;
-        if (!state.memberToken || !video || isLocalSeekTransaction()) {
-            return;
-        }
+        const token = state.memberToken;
+        if (!token || !video || state.heartbeatInFlight || performance.now() < state.retryAt ||
+            isLocalSeekTransaction() || !isExpectedMedia(video)) { return; }
         const mediaReady = isVideoReady(video);
-        if (!isExpectedMedia(video)) { return; }
-        if (isLoadingNewMedia() && mediaReady) {
-            return sendMediaReady(video);
-        }
-        return sendSocket("SyncPlayHeartbeat", {
+        state.heartbeatInFlight = true;
+        const request = isLoadingNewMedia() && mediaReady ? sendMediaReady(video) : sendEvent("SyncPlayHeartbeat", {
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
@@ -1337,14 +1268,17 @@
             IsReady: mediaReady,
             IsActive: state.activeParticipant,
             RoundTripTimeMs: getBestRtt(),
-            ClientUnixMs: Date.now(),
-            ClientMonotonicMs: Math.round(performance.now())
+            ClientUnixMs: Date.now()
+        });
+        return request.finally(function () {
+            if (state.memberToken === token) { state.heartbeatInFlight = false; }
         });
     }
 
     function sendControl(kind, force) {
         const video = state.video;
-        const mediaLoadBlocked = isLoadingNewMedia() && !canControlDuringMediaLoad(video);
+        const transition = getValue(state.room, "MediaTransitionState", "mediaTransitionState") || "None";
+        const mediaLoadBlocked = transition !== "None" || (isLoadingNewMedia() && !canControlDuringMediaLoad(video));
         if (!state.memberToken || !video || !isExpectedMedia(video) || mediaLoadBlocked || (!force && performance.now() < state.suppressUntil)) {
             return Promise.resolve(false);
         }
@@ -1358,21 +1292,26 @@
             Kind: kind,
             PositionTicks: Math.round(video.currentTime * TICKS_PER_SECOND),
             IsPaused: video.paused,
-            ClientUnixMs: Math.round(serverNow()),
-            ClientMonotonicMs: Math.round(performance.now())
+            ClientUnixMs: Math.round(serverNow())
         };
+        const token = state.memberToken;
+        state.localControlId = payload.EventId;
         return sendControlEvent(payload).then(function (accepted) {
-            state.localControlUntil = Math.max(state.localControlUntil, performance.now() + 500);
+            if (state.memberToken === token && state.mediaEpoch === payload.MediaEpoch &&
+                state.localControlId === payload.EventId) {
+                state.localControlUntil = performance.now() + (accepted ? 100 : 500);
+            }
             return accepted;
         });
     }
 
     function sendControlEvent(payload) {
         const token = state.memberToken;
-        return sendSocket("SyncPlayControl", payload).then(function (accepted) {
+        return sendEvent("SyncPlayControl", payload).then(function (accepted) {
             if (accepted) {
                 return true;
             }
+            if (state.memberToken !== token) { return false; }
             // A reverse proxy can drop a response even after Emby processed the
             // request. Reusing the same sequence and EventId is idempotent: a
             // duplicate is rejected without changing the room, while its
@@ -1380,7 +1319,7 @@
             return new Promise(function (resolve) {
                 window.setTimeout(function () {
                     if (state.memberToken !== token) { resolve(false); return; }
-                    sendSocket("SyncPlayControl", payload).then(resolve);
+                    sendEvent("SyncPlayControl", payload).then(resolve);
                 }, 150);
             });
         });
@@ -1394,7 +1333,7 @@
         if (isLoadingNewMedia()) {
             return isBuffering ? Promise.resolve(false) : sendMediaReady(video);
         }
-        return sendSocket("SyncPlayBuffering", {
+        return sendEvent("SyncPlayBuffering", {
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
@@ -1429,7 +1368,7 @@
         if (isActive) {
             state.activeParticipant = true;
         }
-        return sendSocket("SyncPlayMediaReady", {
+        return sendEvent("SyncPlayMediaReady", {
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
@@ -1503,7 +1442,7 @@
         return currentItemId || expectedItemId;
     }
 
-    function sendSocket(messageType, payload) {
+    function sendEvent(messageType, payload) {
         if (!state.apiClient) {
             state.connectionOnline = false;
             renderAll();
@@ -1530,13 +1469,20 @@
                     );
                 }
                 const room = getValue(result, "Room", "room");
+                if (room && getValue(room, "MemberToken", "memberToken") !== requestToken) {
+                    clearRoomState();
+                    return false;
+                }
                 if (room) {
+                    state.lastHttpStateAt = performance.now();
                     applyRoomState(room, "http-event");
                 }
                 if (!state.connectionOnline) {
                     state.connectionOnline = true;
                     renderAll();
                 }
+                state.transportFailures = 0;
+                state.retryAt = 0;
                 const accepted = getValue(result, "Accepted", "accepted");
                 if (accepted === false) {
                     console.warn("[SyncPlay] Server rejected HTTP event", messageType);
@@ -1546,7 +1492,7 @@
             })
             .catch(function (error) {
                 if (requestToken !== state.memberToken) { return false; }
-                state.connectionOnline = false;
+                markTransportFailure();
                 console.warn("[SyncPlay] HTTP event failed", messageType, {
                     elapsedMs: Math.round(performance.now() - started),
                     error: error
@@ -1554,6 +1500,19 @@
                 renderAll();
                 return false;
             });
+    }
+
+    function markTransportFailure() {
+        state.connectionOnline = false;
+        state.transportFailures += 1;
+        state.retryAt = performance.now() + Math.min(10000, 500 * Math.pow(2, Math.min(5, state.transportFailures - 1)));
+    }
+
+    function matchesMembership(data) {
+        const code = getValue(data, "RoomCode", "roomCode") || getValue(data, "Code", "code");
+        return Boolean(state.memberToken && state.room &&
+            getValue(data, "MemberToken", "memberToken") === state.memberToken &&
+            code === getValue(state.room, "Code", "code"));
     }
 
     function getClientInstanceId() {
@@ -1587,12 +1546,10 @@
             return;
         }
         const data = normalizeData(message.Data);
+        if (!matchesMembership(data)) { return; }
         switch (message.MessageType) {
             case "SyncPlayCommand":
                 applyCommand(data);
-                break;
-            case "SyncPlayClockPong":
-                handleClockPong(data);
                 break;
             case "SyncPlayRoomState":
                 applyRoomState(data);
@@ -1614,12 +1571,12 @@
     }
 
     function applyRoomState(room, source) {
-        if (!room) {
+        if (!room || !matchesMembership(room)) {
             return;
         }
         const previousRoom = state.room;
         const previousEpoch = Number(getValue(previousRoom, "MediaEpoch", "mediaEpoch") || state.mediaEpoch);
-        const previousItemId = Number(getValue(previousRoom, "ItemId", "itemId") || state.expectedItemId);
+        const previousItemId = Number(getValue(previousRoom, "ItemId", "itemId") || state.expectedItemId || 0);
         const previousRevision = Number(getValue(previousRoom, "Revision", "revision") || 0);
         const incomingEpoch = Number(getValue(room, "MediaEpoch", "mediaEpoch") || 0);
         if (incomingEpoch < state.mediaEpoch) {
@@ -1662,7 +1619,14 @@
         }
         const mediaChanged = Boolean(previousRoom) &&
             (incomingEpoch > previousEpoch || state.expectedItemId !== previousItemId);
-        if (mediaChanged && state.memberToken) {
+        if (mediaChanged) {
+            state.localSeekInProgress = false;
+            state.localSeekDeadline = 0;
+            state.seekCommitUntil = 0;
+            state.localControlUntil = 0;
+            state.localControlId = null;
+        }
+        if (mediaChanged && state.memberToken && state.expectedItemId > 0 && transition !== "AwaitingHostPlayback") {
             // If the Emby WebSocket is unavailable, reconstruct the Load
             // command from the authoritative room state and use the normal
             // source-settling path.
@@ -1676,6 +1640,8 @@
     function buildRoomCommand(room, kind) {
         const referenceUnixMs = Number(getValue(room, "ReferenceUnixMs", "referenceUnixMs") || serverNow());
         return {
+            RoomCode: getValue(room, "Code", "code"),
+            MemberToken: state.memberToken,
             EventId: "http-room-state-" + String(getValue(room, "Revision", "revision") || 0),
             Kind: kind,
             RoomRevision: Number(getValue(room, "Revision", "revision") || 0),
@@ -1683,7 +1649,7 @@
             ItemId: Number(getValue(room, "ItemId", "itemId") || state.expectedItemId),
             PositionTicks: Math.max(0, Math.round(Number(getValue(room, "PositionTicks", "positionTicks") || 0))),
             ReferenceUnixMs: referenceUnixMs,
-            ExecuteAtUnixMs: serverNow(),
+            ExecuteAtUnixMs: Math.max(serverNow(), referenceUnixMs),
             State: getValue(room, "State", "state") || "Paused",
             Reason: getValue(room, "HoldReason", "holdReason") || "HttpRoomState"
         };
@@ -1730,6 +1696,11 @@
         }
 
         state.activeParticipant = true;
+        const startAt = Number(getValue(room, "ReferenceUnixMs", "referenceUnixMs") || 0);
+        if (startAt > serverNow()) {
+            applyCommand(buildRoomCommand(room, "Play"));
+            return;
+        }
         if (video.paused) {
             executeCommand(video, buildRoomCommand(room, "Play"));
         } else if (Math.abs(driftMs) >= state.hardDriftMs || (revisionChanged && Math.abs(driftMs) > 250)) {
@@ -1750,30 +1721,14 @@
         }
     }
 
-    function handleClockPong(pong) {
-        const eventId = getValue(pong, "EventId", "eventId");
-        const request = state.clockRequests.get(eventId);
-        if (!request) {
-            return;
-        }
-        state.clockRequests.delete(eventId);
-        const receivedUnix = Date.now();
-        const rtt = Math.max(0, Math.round(performance.now() - request.mono));
-        const serverMid = (Number(getValue(pong, "ServerReceiveUnixMs", "serverReceiveUnixMs")) + Number(getValue(pong, "ServerSendUnixMs", "serverSendUnixMs"))) / 2;
-        recordClockSample(rtt, serverMid - ((request.unix + receivedUnix) / 2));
-    }
-
     function recordClockSample(rtt, offset) {
-        if (!Number.isFinite(rtt) || !Number.isFinite(offset)) {
-            return;
-        }
-        state.clockSamples.push({ rtt: Math.max(0, rtt), offset: offset });
-        state.clockSamples = state.clockSamples
-            .sort(function (a, b) { return a.rtt - b.rtt; })
-            .slice(0, 8);
-        if (state.clockSamples.length) {
-            state.clockOffsetMs = state.clockSamples[0].offset;
-        }
+        if (!Number.isFinite(rtt) || !Number.isFinite(offset)) { return; }
+        const now = performance.now();
+        state.clockSamples = state.clockSamples.filter(function (sample) { return now - sample.at < 60000; });
+        state.clockSamples.push({ rtt: Math.max(0, rtt), offset: offset, at: now });
+        state.clockSamples = state.clockSamples.slice(-32);
+        const best = state.clockSamples.reduce(function (a, b) { return a.rtt <= b.rtt ? a : b; });
+        state.clockOffsetMs = best.offset;
     }
 
     function applyCommand(command) {
@@ -1800,15 +1755,12 @@
             state.expectedItemId = Number(getValue(command, "ItemId", "itemId") || 0);
             state.activeParticipant = false;
             state.pendingCommand = command;
-            ensureExpectedMedia(command);
-            const currentItemId = getCurrentItemId();
-            const isMediaSwitchLoad = getValue(command, "Reason", "reason") === "MediaSwitch" ||
-                getValue(command, "Reason", "reason") === "MediaSwitchRetry";
-            if (!isMediaSwitchLoad && state.video &&
-                (!currentItemId || !state.expectedItemId || currentItemId === state.expectedItemId)) {
+            if (isExpectedMedia(state.video)) {
+                state.pendingCommand = null;
                 executeCommand(state.video, command);
+                return Promise.resolve();
             }
-            return;
+            return playExpectedMedia(command).catch(showError);
         }
         const video = state.video;
         if (!video) {
@@ -1818,7 +1770,9 @@
 
         const executeAt = Number(getValue(command, "ExecuteAtUnixMs", "executeAtUnixMs") || 0);
         const delay = Math.max(0, executeAt - serverNow());
-        window.setTimeout(function () {
+        window.clearTimeout(state.commandTimer);
+        state.commandTimer = window.setTimeout(function () {
+            state.commandTimer = null;
             if (isCommandObsolete(command)) {
                 return;
             }
@@ -1831,16 +1785,21 @@
     }
 
     function isCommandObsolete(command) {
+        if (!matchesMembership(command)) { return true; }
         const commandEpoch = Number(getValue(command, "MediaEpoch", "mediaEpoch") || 0);
         if (commandEpoch && commandEpoch < state.mediaEpoch) {
             return true;
         }
         const commandRevision = Number(getValue(command, "RoomRevision", "roomRevision") || 0);
         const roomRevision = Number(getValue(state.room, "Revision", "revision") || 0);
-        return Boolean(commandRevision && roomRevision && commandRevision < roomRevision);
+        const roomEpoch = Number(getValue(state.room, "MediaEpoch", "mediaEpoch") || 0);
+        return Boolean(commandEpoch === roomEpoch && commandRevision && roomRevision && commandRevision < roomRevision);
     }
 
     function executeCommand(video, command) {
+        if (isCommandObsolete(command) || video !== state.video || !isExpectedMedia(video)) { return; }
+        window.clearTimeout(state.commandTimer);
+        state.commandTimer = null;
         const kind = getValue(command, "Kind", "kind");
         const targetSeconds = getCommandTargetSeconds(command);
         const roomState = getValue(command, "State", "state");
@@ -1895,8 +1854,6 @@
         state.pendingCommand = null;
         state.lastLoadCommand = null;
         state.loadCommandExpiresAt = 0;
-        window.clearTimeout(state.mediaFallbackTimer);
-        state.mediaFallbackTimer = null;
     }
 
     function isNewerLoadCommand(incoming, current) {
@@ -1926,43 +1883,39 @@
             Number(getValue(current, "PositionTicks", "positionTicks") || 0);
     }
 
-    function ensureExpectedMedia(command) {
-        const expectedItemId = Number(getValue(command, "ItemId", "itemId") || 0);
-        const expectedEpoch = Number(getValue(command, "MediaEpoch", "mediaEpoch") || state.mediaEpoch);
-        window.clearTimeout(state.mediaFallbackTimer);
-        state.mediaFallbackTimer = window.setTimeout(function () {
-            if (!state.memberToken || expectedEpoch !== state.mediaEpoch || !expectedItemId) {
-                return;
-            }
-            if (state.pendingCommand !== command) {
-                return;
-            }
-            const currentItemId = getCurrentItemId();
-            if (currentItemId && currentItemId === expectedItemId) {
-                return;
-            }
-            playExpectedMedia(command).catch(function (error) {
-                console.warn("[SyncPlay] Media switch fallback failed", error);
-            });
-        }, 1200);
+    function isCurrentMediaRequest(command) {
+        return matchesMembership(command) &&
+            Number(getValue(command, "MediaEpoch", "mediaEpoch")) === state.mediaEpoch &&
+            Number(getValue(command, "ItemId", "itemId")) === state.expectedItemId;
     }
 
-    async function playExpectedMedia(command) {
-        const itemId = Number(getValue(command, "ItemId", "itemId") || 0);
-        if (!itemId || !state.apiClient) {
-            return;
+    function playExpectedMedia(command) {
+        if (!state.apiClient || !isCurrentMediaRequest(command)) { return Promise.resolve(); }
+        const token = state.memberToken;
+        const itemId = Number(getValue(command, "ItemId", "itemId"));
+        const epoch = state.mediaEpoch;
+        const existing = state.mediaLoadRequest;
+        if (existing && existing.token === token && existing.itemId === itemId && existing.epoch === epoch) {
+            return existing.promise;
         }
-        const item = await state.apiClient.getItem(state.apiClient.getCurrentUserId(), String(itemId));
-        const playbackManager = await getPlaybackManager();
-        if (!playbackManager || !playbackManager.play) {
-            throw new Error("Emby playback modules are unavailable.");
-        }
-        await playbackManager.play({
-            items: [item],
-            startPositionTicks: getCommandTargetTicks(command),
-            fullscreen: true,
-            enableRemotePlayers: false
+        const request = { token: token, itemId: itemId, epoch: epoch };
+        state.mediaLoadRequest = request;
+        request.promise = (async function () {
+            const item = await state.apiClient.getItem(state.apiClient.getCurrentUserId(), String(itemId));
+            if (!isCurrentMediaRequest(command)) { return; }
+            const manager = await getPlaybackManager();
+            if (!isCurrentMediaRequest(command)) { return; }
+            if (!manager || !manager.play) { throw new Error("Emby 播放模块不可用，请刷新后重试。"); }
+            await manager.play({
+                items: [item],
+                startPositionTicks: getCommandTargetTicks(state.lastLoadCommand || command),
+                fullscreen: true,
+                enableRemotePlayers: false
+            });
+        })().finally(function () {
+            if (state.mediaLoadRequest === request) { state.mediaLoadRequest = null; }
         });
+        return request.promise;
     }
 
     function getPlaybackManager() {
@@ -2018,7 +1971,8 @@
         let stableChecks = 0;
         let playbackApplied = false;
         const alignAfterSourceSettles = function () {
-            if (generation !== state.loadAlignmentGeneration || video !== state.video) {
+            if (generation !== state.loadAlignmentGeneration || video !== state.video ||
+                !isCurrentMediaRequest(command) || !isExpectedMedia(video)) {
                 return;
             }
 
@@ -2032,7 +1986,11 @@
                 stableChecks += 1;
             }
 
-            if (!playbackApplied && getValue(command, "State", "state") === "Playing") {
+            const startsInFuture = getValue(command, "State", "state") === "Playing" &&
+                Number(getValue(command, "ReferenceUnixMs", "referenceUnixMs") || 0) > serverNow();
+            if (startsInFuture) {
+                if (!video.paused) { state.suppressUntil = performance.now() + 800; video.pause(); }
+            } else if (!playbackApplied && getValue(command, "State", "state") === "Playing") {
                 if (video.paused) {
                     state.suppressUntil = performance.now() + 800;
                     const playPromise = video.play();
@@ -2045,9 +2003,9 @@
                 video.pause();
                 restorePlaybackRate();
             }
-            playbackApplied = true;
+            if (!startsInFuture) { playbackApplied = true; }
 
-            if (stableChecks < 4 && performance.now() - startedAt < 10000) {
+            if ((!playbackApplied || stableChecks < 4) && performance.now() - startedAt < 10000) {
                 window.setTimeout(alignAfterSourceSettles, 250);
             }
         };
@@ -2097,7 +2055,9 @@
     }
 
     function beginLocalSeek(video) {
-        if (!state.memberToken || isExpectedProgrammaticSeek(video)) {
+        const transition = getValue(state.room, "MediaTransitionState", "mediaTransitionState") || "None";
+        if (!state.memberToken || !isExpectedMedia(video) || transition !== "None" ||
+            (!state.activeParticipant && isAwaitingMediaReady()) || isExpectedProgrammaticSeek(video)) {
             return;
         }
         const now = performance.now();
@@ -2125,10 +2085,14 @@
         state.seekCommitUntil = performance.now() + 5000;
         state.programmaticSeekTarget = null;
         state.programmaticSeekUntil = 0;
+        const token = state.memberToken;
+        const epoch = state.mediaEpoch;
         sendControl("Seek", true).then(function () {
+            if (state.memberToken !== token || state.mediaEpoch !== epoch) { return; }
             state.seekCommitUntil = performance.now() + 600;
             window.setTimeout(function () {
-                if (video !== state.video || state.localSeekInProgress) {
+                if (state.memberToken !== token || state.mediaEpoch !== epoch ||
+                    video !== state.video || state.localSeekInProgress) {
                     return;
                 }
                 state.seekCommitUntil = 0;
@@ -2183,7 +2147,7 @@
         if (state.pendingCommand || recentLoad) {
             const pending = state.pendingCommand || recentLoad;
             state.pendingCommand = null;
-            window.setTimeout(function () { executeCommand(video, pending); }, 200);
+            applyCommand(pending);
         }
         renderAll();
 
@@ -2213,11 +2177,7 @@
         if (!pending || getValue(pending, "Kind", "kind") !== "Load") {
             return;
         }
-        const expectedItemId = Number(getValue(pending, "ItemId", "itemId") || 0);
-        const currentItemId = getCurrentItemId();
-        if (expectedItemId && currentItemId && expectedItemId !== currentItemId) {
-            return;
-        }
+        if (!isCurrentMediaRequest(pending) || !isExpectedMedia(video)) { return; }
         state.pendingCommand = null;
         executeCommand(video, pending);
     }
@@ -2333,7 +2293,7 @@
     }
 
     function getBestRtt() {
-        return state.clockSamples.length ? state.clockSamples[0].rtt : 0;
+        return state.clockSamples.length ? Math.min.apply(null, state.clockSamples.map(function (sample) { return sample.rtt; })) : 0;
     }
 
     function createEventId() {
@@ -2346,6 +2306,7 @@
     async function apiRequest(path, method, body) {
         const options = {
             type: method,
+            timeout: 5000,
             url: state.apiClient.getUrl(path),
             dataType: "json",
             headers: { Accept: "application/json" }

@@ -8,7 +8,6 @@
             ["HeartbeatIntervalMs", "SoftDriftThresholdMs", "HardDriftThresholdMs", "ReadyBufferSeconds", "MaxMembersPerRoom"].forEach(function (name) {
                 page.querySelector("#" + name).value = config[name];
             });
-            page.querySelector("#EnableDebugLogging").checked = config.EnableDebugLogging;
             Dashboard.hideLoadingMsg();
         });
     });
@@ -19,7 +18,6 @@
             ["HeartbeatIntervalMs", "SoftDriftThresholdMs", "HardDriftThresholdMs", "ReadyBufferSeconds", "MaxMembersPerRoom"].forEach(function (name) {
                 config[name] = Number(page.querySelector("#" + name).value);
             });
-            config.EnableDebugLogging = page.querySelector("#EnableDebugLogging").checked;
             return ApiClient.updatePluginConfiguration(pluginId, config);
         }).then(Dashboard.processPluginConfigurationUpdateResult);
         return false;

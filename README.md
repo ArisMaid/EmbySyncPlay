@@ -16,12 +16,14 @@
 
 从 [Releases](../../releases) 下载：
 
-- `EmbySyncPlay-1.5.9-amilys.zip`：推荐安装包，包含 DLL、Web 加载器和安装说明。
+- `EmbySyncPlay-1.5.10-amilys.zip`：推荐安装包，包含 DLL、Web 加载器和安装说明。
 - `Emby.SyncPlay.dll`：仅服务端组件，适用于已单独配置 Web 加载器的环境。
+
+升级到 1.5.10 必须同时更新 DLL 与 Web 加载器，再刷新所有参与同步的页面。该版本要求消息携带成员凭证和媒体代次，不支持新旧客户端混用。
 
 Docker 用户也可直接构建：
 
-发布镜像（Linux amd64）：`ghcr.io/arismaid/embysyncplay:1.5.9`。
+发布镜像（Linux amd64）：`ghcr.io/arismaid/embysyncplay:1.5.10`。
 镜像基于 `amilys/embyserver:4.9.3.0`；现有服务器版本高于此版本时，不要直接降级并复用配置，优先安装插件包。
 
 ```powershell
@@ -37,10 +39,13 @@ docker compose up -d --build
 ```powershell
 .\scripts\build.ps1
 node --test tests/client*.test.js
+.\tests\build-failure.test.ps1
 ```
 
 构建产物位于 `dist/Emby.SyncPlay.dll`。
 
 ## 当前版本
 
-`1.5.9`
+`1.5.10`
+
+本版针对成员生命周期和同步时序完成 .NET 38 项、前端 59 项测试，以及 HTTP-only 本地双页面真实浏览器验证（实际 RoomManager + Emby 接口替身）。未在用户 NAS 部署，不代表实际 Emby/NAS 双客户端验收。

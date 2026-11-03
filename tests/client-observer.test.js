@@ -230,15 +230,15 @@ test("room codes are restricted to three decimal digits", () => {
     assert.doesNotMatch(source, /4 位房间码|8 位房间码|A-Z2-9/);
 });
 
-test("header quick join uses Emby playback module and item-route fallback", () => {
+test("header quick join shares the scoped Emby playback loader", () => {
     const clientPath = path.join(__dirname, "..", "src", "Emby.SyncPlay", "Web", "client.js");
     const source = fs.readFileSync(clientPath, "utf8");
 
     assert.match(source, /querySelector\("\.headerRight"\)/);
     assert.match(source, /headerButton headerSectionItem paper-icon-button-light syncPlay-controlButton syncPlay-headerButton/);
     assert.match(source, /Emby\.importModule\("\.\/modules\/common\/playback\/playbackmanager\.js"\)/);
-    assert.match(source, /startPositionTicks: positionTicks/);
-    assert.match(source, /#!\/item\?id=/);
+    assert.match(source, /startPositionTicks: getCommandTargetTicks/);
+    assert.doesNotMatch(source, /navigateToRoomMediaFallback/);
     assert.match(source, /lastLoadCommand/);
     assert.match(source, /loadCommandExpiresAt/);
 });
@@ -540,7 +540,7 @@ test("local seek transaction suppresses heartbeat and buffering races", () => {
     assert.match(source, /seeked: function \(\) \{ finishLocalSeek\(video\); \}/);
     assert.match(source, /sendControl\("Seek", true\)/);
     assert.match(source, /!video\.seeking && !isLocalSeekTransaction\(\)/);
-    assert.match(source, /!state\.memberToken \|\| !video \|\| isLocalSeekTransaction\(\)/);
+    assert.match(extractFunction(source, 'sendHeartbeat'), /isLocalSeekTransaction\(\)/);
     assert.match(source, /state\.loadAlignmentGeneration \+= 1/);
 });
 
@@ -551,7 +551,7 @@ test("HTTP room-state polling provides a WebSocket-independent sync fallback", (
     const pollRoomState = extractFunction(source, "pollRoomState");
     const getStatusPath = extractFunction(source, "getStatusPath");
     const applyRoomState = extractFunction(source, "applyRoomState");
-    const sendSocket = extractFunction(source, "sendSocket");
+    const sendEvent = extractFunction(source, "sendEvent");
 
     assert.match(startRealtime, /statusTimer/);
     assert.match(startRealtime, /pollRoomState\(\)/);
@@ -559,8 +559,8 @@ test("HTTP room-state polling provides a WebSocket-independent sync fallback", (
     assert.match(pollRoomState, /recordClockSample/);
     assert.match(applyRoomState, /buildRoomCommand\(room, "Load"\)/);
     assert.match(applyRoomState, /reconcileRoomPlayback\(room/);
-    assert.match(sendSocket, /applyRoomState\(room, "http-event"\)/);
-    assert.match(sendSocket, /ServerReceiveUnixMs/);
+    assert.match(sendEvent, /applyRoomState\(room, "http-event"\)/);
+    assert.match(sendEvent, /ServerReceiveUnixMs/);
 });
 
 test("HTTP fallback can issue controls after a stale media-loading banner", () => {
@@ -684,17 +684,17 @@ test("Load command delegates to source-settling alignment", () => {
         "scheduleLoadAlignment",
         "alignVideo",
         "restorePlaybackRate",
-        "nudgeVideo",
+        "nudgeVideo", "isCommandObsolete", "isExpectedMedia", "window",
         "return (" + functionSource + ");"
     )(
-        { suppressUntil: 0 },
+        { suppressUntil: 0, video },
         { now: () => 50 },
         (object, pascalName, camelName) => object[pascalName] !== undefined ? object[pascalName] : object[camelName],
         () => 12,
         (targetVideo, command) => scheduled.push({ targetVideo, command }),
         () => {},
         () => {},
-        () => {}
+        () => {}, () => false, () => true, { clearTimeout() {} }
     );
 
     executeCommand(video, {
@@ -730,7 +730,7 @@ test("Load alignment retries after Emby replaces the media source", () => {
         "getValue",
         "getCommandTargetSeconds",
         "alignVideo",
-        "restorePlaybackRate",
+        "restorePlaybackRate", "isCurrentMediaRequest", "isExpectedMedia", "serverNow",
         "return (" + functionSource + ");"
     )(
         state,
@@ -739,7 +739,7 @@ test("Load alignment retries after Emby replaces the media source", () => {
         (object, pascalName, camelName) => object[pascalName] !== undefined ? object[pascalName] : object[camelName],
         () => 12,
         (targetVideo, seconds) => { aligned.push(seconds); targetVideo.currentTime = seconds; },
-        () => {}
+        () => {}, () => true, () => true, () => now
     );
 
     scheduleLoadAlignment(video, { State: "Playing" });

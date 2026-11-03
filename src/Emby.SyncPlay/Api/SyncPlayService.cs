@@ -37,11 +37,13 @@ namespace Emby.SyncPlay.Api
     [Route("/SyncPlay/Rooms/Leave", "POST")]
     public sealed class LeaveRoomRequest : IReturn<bool>
     {
+        public string MemberToken { get; set; }
     }
 
     [Route("/SyncPlay/Rooms/{Code}", "DELETE")]
     public sealed class CloseRoomRequest : IReturn<bool>
     {
+        public string MemberToken { get; set; }
         public string Code { get; set; }
     }
 
@@ -120,13 +122,15 @@ namespace Emby.SyncPlay.Api
         public object Post(LeaveRoomRequest request)
         {
             EnsureReady();
-            return SyncPlayRuntime.Rooms.LeaveRoom(GetCurrentSession().Id);
+            if (string.IsNullOrWhiteSpace(request.MemberToken)) { throw new ArgumentException("Membership token is required."); }
+            return SyncPlayRuntime.Rooms.LeaveRoom(GetCurrentSession().Id, request.MemberToken);
         }
 
         public object Delete(CloseRoomRequest request)
         {
             EnsureReady();
-            return SyncPlayRuntime.Rooms.CloseRoom(request.Code, GetCurrentSession().Id, false);
+            if (string.IsNullOrWhiteSpace(request.MemberToken)) { throw new ArgumentException("Membership token is required."); }
+            return SyncPlayRuntime.Rooms.CloseRoom(request.Code, GetCurrentSession().Id, false, request.MemberToken);
         }
 
         public object Get(GetSyncPlayStatusRequest request)
@@ -138,28 +142,20 @@ namespace Emby.SyncPlay.Api
         public async Task<object> Post(PostSyncPlayEventRequest request)
         {
             EnsureReady();
-            if (request == null || string.IsNullOrWhiteSpace(request.MessageType) || request.Data == null)
+            if (request == null || string.IsNullOrWhiteSpace(request.MessageType) || request.Data == null ||
+                string.IsNullOrWhiteSpace(request.Data.RoomCode) || request.Data.ClientSequence <= 0 ||
+                string.IsNullOrWhiteSpace(request.Data.ClientInstanceId))
             {
                 throw new ArgumentException("Invalid SyncPlay event.");
             }
 
             var session = GetCurrentSession();
             var serverReceiveUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            // During a media transition Emby can still expose the previous
-            // NowPlayingItem while the browser is already loading the new
-            // item. Preserve the client's epoch/item stamp when it has one;
-            // only fill a missing stamp from the session as a compatibility
-            // fallback for older clients.
-            if (request.Data.ItemId <= 0 && session.NowPlayingItem != null &&
-                long.TryParse(session.NowPlayingItem.Id, out var currentItemId))
-            {
-                request.Data.ItemId = currentItemId;
-            }
-
             var accepted = await SyncPlayRuntime.Rooms.ProcessSocketMessageAsync(
                     request.MessageType,
                     request.Data,
-                    CancellationToken.None)
+                    CancellationToken.None,
+                    session.Id)
                 .ConfigureAwait(false);
             var roomStatus = SyncPlayRuntime.Rooms.GetStatus(session.Id);
             return new SyncPlayEventResult

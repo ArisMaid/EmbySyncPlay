@@ -17,8 +17,6 @@ namespace Emby.SyncPlay
         public int EmptyRoomTimeoutMinutes { get; set; } = 10;
 
         public int MaxMembersPerRoom { get; set; } = 20;
-
-        public bool EnableDebugLogging { get; set; }
     }
 }
 

@@ -32,6 +32,8 @@ namespace Emby.SyncPlay.Core
             new ConcurrentDictionary<string, MembershipReference>(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _sessionRooms =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // One lock coordinates membership indexes and short room-state mutations.
+        private readonly object _gate = new object();
         private readonly ISyncPlayClock _clock;
         private readonly ISyncPlayCommandSink _commandSink;
         private readonly Func<PluginConfiguration> _configuration;
@@ -54,41 +56,44 @@ namespace Emby.SyncPlay.Core
             bool isPaused,
             string roomName)
         {
-            ValidateSession(session);
-            var waiting = itemId <= 0;
-            if (waiting) { itemId = 0; positionTicks = 0; isPaused = true; }
-
-            LeaveRoom(session.SessionId);
-            var now = _clock.UtcNow;
-            var nowMs = _clock.UnixTimeMilliseconds;
-            var room = new SyncPlayRoom
+            lock (_gate)
             {
-                Name = NormalizeRoomName(roomName, session.UserName),
-                CreatorSessionId = session.SessionId,
-                ItemId = itemId,
-                ItemName = itemName ?? string.Empty,
-                PositionTicks = Math.Max(0, positionTicks),
-                ReferenceUnixMs = nowMs,
-                State = isPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing,
-                StateBeforeHold = isPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing,
-                Revision = 1,
-                MediaEpoch = 1,
-                MediaTransitionState = waiting ? MediaTransitionState.AwaitingHostPlayback : MediaTransitionState.None,
-                CreatedAt = now,
-                LastActivityAt = now
-            };
+                ValidateSession(session);
+                var waiting = itemId <= 0;
+                if (waiting) { itemId = 0; positionTicks = 0; isPaused = true; }
 
-            var member = CreateMember(session, isPaused);
-            member.MediaEpoch = room.MediaEpoch;
-            member.CurrentItemId = itemId;
-            member.IsMediaReady = !waiting;
-            member.IsReady = !waiting;
-            member.IsActive = !waiting;
-            room.Members[session.SessionId] = member;
-            AddRoomWithUniqueCode(room);
+                var now = _clock.UtcNow;
+                var nowMs = _clock.UnixTimeMilliseconds;
+                var room = new SyncPlayRoom
+                {
+                    Name = NormalizeRoomName(roomName, session.UserName),
+                    CreatorSessionId = session.SessionId,
+                    ItemId = itemId,
+                    ItemName = itemName ?? string.Empty,
+                    PositionTicks = Math.Max(0, positionTicks),
+                    ReferenceUnixMs = nowMs,
+                    State = isPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing,
+                    StateBeforeHold = isPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing,
+                    Revision = 1,
+                    MediaEpoch = 1,
+                    MediaTransitionState = waiting ? MediaTransitionState.AwaitingHostPlayback : MediaTransitionState.None,
+                    CreatedAt = now,
+                    LastActivityAt = now
+                };
 
-            RegisterMember(room, member);
-            return BuildJoinResult(room, member);
+                var member = CreateMember(session, isPaused);
+                member.MediaEpoch = room.MediaEpoch;
+                member.CurrentItemId = itemId;
+                member.IsMediaReady = !waiting;
+                member.IsReady = !waiting;
+                member.IsActive = !waiting;
+                room.Members[session.SessionId] = member;
+                AddRoomWithUniqueCode(room);
+                LeaveRoom(session.SessionId);
+
+                RegisterMember(room, member);
+                return BuildJoinResult(room, member);
+            }
         }
 
         public async Task<JoinRoomResult> JoinRoomAsync(
@@ -97,23 +102,27 @@ namespace Emby.SyncPlay.Core
             CancellationToken cancellationToken)
         {
             ValidateSession(session);
-            if (!_rooms.TryGetValue(NormalizeCode(roomCode), out var room))
-            {
-                throw new KeyNotFoundException("Room not found.");
-            }
-
-            LeaveRoom(session.SessionId);
-            SyncPlayMember member;
+            SyncPlayRoom room;
             SyncPlayCommand playCommand;
-            lock (room.Gate)
+            JoinRoomResult result;
+            lock (_gate)
             {
-                var config = GetConfiguration();
-                if (room.Members.Count >= config.MaxMembersPerRoom)
+                if (!_rooms.TryGetValue(NormalizeCode(roomCode), out room))
+                {
+                    throw new KeyNotFoundException("Room not found.");
+                }
+                if (room.Members.TryGetValue(session.SessionId, out var existing))
+                {
+                    existing.LastHeartbeatUnixMs = _clock.UnixTimeMilliseconds;
+                    return BuildJoinResult(room, existing);
+                }
+                if (room.Members.Count >= GetConfiguration().MaxMembersPerRoom)
                 {
                     throw new InvalidOperationException("Room is full.");
                 }
 
-                member = CreateMember(session, true);
+                LeaveRoom(session.SessionId);
+                var member = CreateMember(session, true);
                 member.IsActive = false;
                 member.IsReady = false;
                 member.MediaEpoch = room.MediaEpoch;
@@ -124,18 +133,17 @@ namespace Emby.SyncPlay.Core
                 room.LastActivityAt = _clock.UtcNow;
                 room.Revision++;
                 RegisterMember(room, member);
-
                 playCommand = room.ItemId > 0 && room.MediaTransitionState != MediaTransitionState.AwaitingHostPlayback
                     ? BuildCommand(room, "Load", session.SessionId, _clock.UnixTimeMilliseconds) : null;
+                result = BuildJoinResult(room, member);
             }
 
             if (playCommand != null)
             {
-                await _commandSink.SendAsync(session.SessionId, "SyncPlayCommand", playCommand, cancellationToken)
-                    .ConfigureAwait(false);
+                await SendCommandAsync(room, session.SessionId, playCommand, cancellationToken).ConfigureAwait(false);
             }
             await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
-            return BuildJoinResult(room, member);
+            return result;
         }
 
         public RoomDto GetRoom(string code, string requestingSessionId)
@@ -145,7 +153,7 @@ namespace Emby.SyncPlay.Core
                 return null;
             }
 
-            lock (room.Gate)
+            lock (_gate)
             {
                 return MapRoom(room, requestingSessionId);
             }
@@ -160,72 +168,42 @@ namespace Emby.SyncPlay.Core
                 return null;
             }
 
-            lock (room.Gate)
+            lock (_gate)
             {
                 if (!room.Members.TryGetValue(sessionId, out var member))
                 {
                     return null;
                 }
 
-                if (room.ItemId == 0) { room.LastActivityAt = _clock.UtcNow; }
+                member.LastHeartbeatUnixMs = _clock.UnixTimeMilliseconds;
+                room.LastActivityAt = _clock.UtcNow;
                 return BuildJoinResult(room, member);
             }
         }
 
-        public bool LeaveRoom(string sessionId)
+        public bool LeaveRoom(string sessionId, string expectedToken = null)
         {
-            if (string.IsNullOrWhiteSpace(sessionId) ||
-                !_sessionRooms.TryGetValue(sessionId, out var roomCode) ||
-                !_rooms.TryGetValue(roomCode, out var room))
+            SyncPlayRoom room;
+            lock (_gate)
             {
-                return false;
-            }
-
-            lock (room.Gate)
-            {
+                if (string.IsNullOrWhiteSpace(sessionId) ||
+                    !_sessionRooms.TryGetValue(sessionId, out var code) ||
+                    !_rooms.TryGetValue(code, out room) ||
+                    !room.Members.TryGetValue(sessionId, out var member) ||
+                    (expectedToken != null && !string.Equals(expectedToken, member.Token, StringComparison.Ordinal))) { return false; }
                 if (string.Equals(room.CreatorSessionId, sessionId, StringComparison.OrdinalIgnoreCase))
                 {
                     return CloseRoomInternal(room, "CreatorLeft");
                 }
-            }
-
-            _sessionRooms.TryRemove(sessionId, out _);
-            SyncPlayMember member = null;
-            var removeRoom = false;
-            lock (room.Gate)
-            {
-                if (room.Members.TryGetValue(sessionId, out member))
-                {
-                    room.Members.Remove(sessionId);
-                    room.Revision++;
-                    room.LastActivityAt = _clock.UtcNow;
-                }
-
-                removeRoom = room.Members.Count == 0;
-            }
-
-            if (member != null)
-            {
+                _sessionRooms.TryRemove(sessionId, out _);
                 _tokens.TryRemove(member.Token, out _);
+                room.Members.Remove(sessionId);
+                room.Revision++;
+                room.LastActivityAt = _clock.UtcNow;
             }
-
-            if (removeRoom)
-            {
-                _rooms.TryRemove(roomCode, out _);
-            }
-            else
-            {
-                _ = BroadcastStateAsync(room, CancellationToken.None);
-                _ = TryCompleteMediaLoadingAsync(room, sessionId, CancellationToken.None);
-            }
-
-            return member != null;
-        }
-
-        public bool HandlePlaybackStopped(string sessionId)
-        {
-            var result = HandlePlaybackStopped(sessionId, 0, null, false);
-            return result.Handled && !string.Equals(result.Reason, "InactiveInitialLoad", StringComparison.Ordinal);
+            _ = BroadcastStateAsync(room, CancellationToken.None);
+            _ = TryCompleteMediaLoadingAsync(room, sessionId, CancellationToken.None);
+            return true;
         }
 
         public PlaybackTransitionResult HandlePlaybackStopped(
@@ -241,9 +219,10 @@ namespace Emby.SyncPlay.Core
                 return new PlaybackTransitionResult();
             }
 
-            lock (room.Gate)
+            SyncPlayMember member;
+            lock (_gate)
             {
-                if (!room.Members.TryGetValue(sessionId, out var member))
+                if (!room.Members.TryGetValue(sessionId, out member))
                 {
                     return new PlaybackTransitionResult();
                 }
@@ -298,26 +277,23 @@ namespace Emby.SyncPlay.Core
                 }
             }
 
-            var left = LeaveRoom(sessionId);
+            var left = LeaveRoom(sessionId, member.Token);
             return Result(left, left, false, left ? "ViewerStopped" : null, 0);
         }
 
-        public bool CloseRoom(string code, string sessionId, bool isAdministrator)
+        public bool CloseRoom(string code, string sessionId, bool isAdministrator, string expectedToken = null)
         {
-            if (!_rooms.TryGetValue(NormalizeCode(code), out var room))
+            lock (_gate)
             {
-                return false;
-            }
-
-            lock (room.Gate)
-            {
+                if (!_rooms.TryGetValue(NormalizeCode(code), out var room)) { return false; }
+                if (expectedToken != null && (!room.Members.TryGetValue(sessionId, out var member) ||
+                    !string.Equals(expectedToken, member.Token, StringComparison.Ordinal))) { return false; }
                 if (!isAdministrator && !string.Equals(room.CreatorSessionId, sessionId, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new UnauthorizedAccessException("Only the room creator or an administrator can close the room.");
                 }
+                return CloseRoomInternal(room, "Closed");
             }
-
-            return CloseRoomInternal(room, "Closed");
         }
 
         public async Task<PlaybackTransitionResult> HandlePlaybackStartedAsync(
@@ -345,7 +321,7 @@ namespace Emby.SyncPlay.Core
             List<string> viewerSessionIds = null;
             long resultEpoch;
 
-            lock (room.Gate)
+            lock (_gate)
             {
                 if (!room.Members.TryGetValue(sessionId, out member))
                 {
@@ -398,7 +374,6 @@ namespace Emby.SyncPlay.Core
                     {
                         beginTransition = true;
                         var nowMs = _clock.UnixTimeMilliseconds;
-                        room.PreviousItemId = room.ItemId;
                         room.ItemId = itemId;
                         room.ItemName = itemName ?? string.Empty;
                         room.PositionTicks = Math.Max(0, positionTicks);
@@ -468,10 +443,10 @@ namespace Emby.SyncPlay.Core
 
             if (beginTransition && !hostOnly)
             {
-                await _commandSink.SendAsync(sessionId, "SyncPlayCommand", holdCommand, cancellationToken)
+                await SendCommandAsync(room, sessionId, holdCommand, cancellationToken)
                     .ConfigureAwait(false);
                 var sends = viewerSessionIds.Select(id =>
-                    _commandSink.SendAsync(id, "SyncPlayCommand", loadCommand, cancellationToken));
+                    SendCommandAsync(room, id, loadCommand, cancellationToken));
                 await Task.WhenAll(sends).ConfigureAwait(false);
             }
 
@@ -482,54 +457,32 @@ namespace Emby.SyncPlay.Core
         public async Task<bool> ProcessSocketMessageAsync(
             string messageType,
             SyncPlaySocketEnvelope envelope,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string authenticatedSessionId = null)
         {
-            if (envelope == null || string.IsNullOrWhiteSpace(envelope.MemberToken) ||
-                !_tokens.TryGetValue(envelope.MemberToken, out var membership) ||
-                !_rooms.TryGetValue(membership.RoomCode, out var room))
-            {
-                return false;
-            }
-
+            SyncPlayRoom room;
             SyncPlayMember member;
-            lock (room.Gate)
+            lock (_gate)
             {
-                if (!room.Members.TryGetValue(membership.SessionId, out member) ||
-                    !string.Equals(member.Token, envelope.MemberToken, StringComparison.Ordinal))
+                if (envelope == null || string.IsNullOrWhiteSpace(envelope.MemberToken) ||
+                    !_tokens.TryGetValue(envelope.MemberToken, out var membership) ||
+                    !_rooms.TryGetValue(membership.RoomCode, out room) ||
+                    !room.Members.TryGetValue(membership.SessionId, out member) ||
+                    !string.Equals(member.Token, envelope.MemberToken, StringComparison.Ordinal) ||
+                    (authenticatedSessionId != null && !string.Equals(authenticatedSessionId, member.SessionId, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(envelope.RoomCode) && envelope.RoomCode != room.Code))
                 {
                     return false;
-                }
-
-                // A browser reload keeps the room membership token but starts
-                // its sequence counter from zero. Scope the counter to a page
-                // instance so reconnecting cannot make every control stale.
-                if (!string.IsNullOrWhiteSpace(envelope.ClientInstanceId) &&
-                    !string.Equals(member.ClientInstanceId, envelope.ClientInstanceId, StringComparison.Ordinal))
-                {
-                    if (member.RetiredClientInstances.Contains(envelope.ClientInstanceId))
-                    {
-                        return false;
-                    }
-                    if (!string.IsNullOrEmpty(member.ClientInstanceId))
-                    {
-                        member.RetiredClientInstances.Add(member.ClientInstanceId);
-                    }
-                    member.ClientInstanceId = envelope.ClientInstanceId;
-                    member.LastClientSequence = 0;
                 }
             }
 
             switch (messageType)
             {
-                case "SyncPlayClockPing":
-                    await SendClockPongAsync(member, envelope, cancellationToken).ConfigureAwait(false);
-                    return true;
                 case "SyncPlayControl":
                     return await HandleControlAsync(room, member, envelope, cancellationToken).ConfigureAwait(false);
                 case "SyncPlayHeartbeat":
-                    return await HandleHeartbeatAsync(room, member, envelope, cancellationToken).ConfigureAwait(false);
                 case "SyncPlayBuffering":
-                    return await HandleBufferingAsync(room, member, envelope, cancellationToken).ConfigureAwait(false);
+                    return await HandleHeartbeatAsync(room, member, envelope, cancellationToken).ConfigureAwait(false);
                 case "SyncPlayMediaReady":
                     return await HandleMediaReadyAsync(room, member, envelope, cancellationToken).ConfigureAwait(false);
                 default:
@@ -550,8 +503,9 @@ namespace Emby.SyncPlay.Core
                 SyncPlayCommand retryCommand = null;
                 List<string> resumeSessionIds = null;
                 SyncPlayCommand resumeCommand = null;
+                var presenceChanged = false;
 
-                lock (room.Gate)
+                lock (_gate)
                 {
                     if (room.MediaTransitionState == MediaTransitionState.AwaitingHostPlayback &&
                         room.TransitionDeadlineUnixMs > 0 && nowMs >= room.TransitionDeadlineUnixMs)
@@ -590,6 +544,23 @@ namespace Emby.SyncPlay.Core
                             }
                         }
                     }
+                    if (room.MediaTransitionState == MediaTransitionState.None)
+                    {
+                        var staleBefore = nowMs - GetConfiguration().ReconnectGraceSeconds * 1000L;
+                        foreach (var member in room.Members.Values.Where(member => member.IsActive && member.LastHeartbeatUnixMs < staleBefore))
+                        {
+                            member.IsActive = false;
+                            member.IsBuffering = false;
+                            member.IsReady = false;
+                            presenceChanged = true;
+                        }
+                        if (presenceChanged)
+                        {
+                            room.Revision++;
+                            resumeCommand = UpdateBufferingState(room, room.CreatorSessionId, nowMs) ?? resumeCommand;
+                            resumeSessionIds = room.Members.Values.Where(member => member.IsActive).Select(member => member.SessionId).ToList();
+                        }
+                    }
                 }
 
                 if (close)
@@ -604,7 +575,7 @@ namespace Emby.SyncPlay.Core
                 if (retryCommand != null)
                 {
                     await Task.WhenAll(retrySessionIds.Select(id =>
-                        _commandSink.SendAsync(id, "SyncPlayCommand", retryCommand, cancellationToken)))
+                        SendCommandAsync(room, id, retryCommand, cancellationToken)))
                         .ConfigureAwait(false);
                     result.LoadsRetried++;
                 }
@@ -612,10 +583,14 @@ namespace Emby.SyncPlay.Core
                 if (resumeCommand != null)
                 {
                     await Task.WhenAll(resumeSessionIds.Select(id =>
-                        _commandSink.SendAsync(id, "SyncPlayCommand", resumeCommand, cancellationToken)))
+                        SendCommandAsync(room, id, resumeCommand, cancellationToken)))
                         .ConfigureAwait(false);
                     await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
                     result.LoadingBarriersReleased++;
+                }
+                else if (presenceChanged)
+                {
+                    await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -624,29 +599,19 @@ namespace Emby.SyncPlay.Core
 
         public int CleanupExpiredRooms()
         {
-            var threshold = _clock.UtcNow.AddMinutes(-GetConfiguration().EmptyRoomTimeoutMinutes);
-            var removed = 0;
-            foreach (var pair in _rooms.ToArray())
+            lock (_gate)
             {
-                var stale = false;
-                lock (pair.Value.Gate)
+                var threshold = _clock.UtcNow.AddMinutes(-GetConfiguration().EmptyRoomTimeoutMinutes);
+                var removed = 0;
+                foreach (var room in _rooms.Values.ToArray())
                 {
-                    stale = pair.Value.Members.Count == 0 || pair.Value.LastActivityAt < threshold;
-                }
-
-                if (stale && _rooms.TryRemove(pair.Key, out var room))
-                {
-                    foreach (var member in room.Members.Values)
+                    if (room.Members.Count == 0 || room.LastActivityAt < threshold)
                     {
-                        _tokens.TryRemove(member.Token, out _);
-                        _sessionRooms.TryRemove(member.SessionId, out _);
+                        if (CloseRoomInternal(room, "Expired")) { removed++; }
                     }
-
-                    removed++;
                 }
+                return removed;
             }
-
-            return removed;
         }
 
         private async Task<bool> HandleControlAsync(
@@ -656,21 +621,16 @@ namespace Emby.SyncPlay.Core
             CancellationToken cancellationToken)
         {
             SyncPlayCommand command;
-            lock (room.Gate)
+            lock (_gate)
             {
                 if (room.MediaTransitionState != MediaTransitionState.None ||
-                    !IsEnvelopeForCurrentMedia(room, envelope))
+                    !TryAcceptEvent(room, member, envelope, true))
                 {
                     return false;
                 }
 
-                if (envelope.ClientSequence <= member.LastClientSequence)
-                {
-                    return false;
-                }
-
-                member.LastClientSequence = envelope.ClientSequence;
-                if (!Enum.TryParse(envelope.Kind, true, out SyncControlKind kind))
+                if (!Enum.TryParse(envelope.Kind, true, out SyncControlKind kind) ||
+                    (kind != SyncControlKind.Play && kind != SyncControlKind.Pause && kind != SyncControlKind.Seek))
                 {
                     return false;
                 }
@@ -755,9 +715,9 @@ namespace Emby.SyncPlay.Core
             SyncPlayCommand releaseCommand = null;
             List<string> releaseSessionIds = null;
             var mediaStateChanged = false;
-            lock (room.Gate)
+            lock (_gate)
             {
-                if (!IsEnvelopeForCurrentMedia(room, envelope))
+                if (!TryAcceptEvent(room, member, envelope, false))
                 {
                     return false;
                 }
@@ -768,7 +728,7 @@ namespace Emby.SyncPlay.Core
                 member.IsPaused = envelope.IsPaused;
                 member.IsBuffering = envelope.IsBuffering;
                 member.IsReady = envelope.IsReady;
-                member.IsActive = envelope.IsActive;
+                member.IsActive = envelope.IsActive || (envelope.IsReady && !envelope.IsBuffering && room.MediaTransitionState == MediaTransitionState.None);
                 member.RoundTripTimeMs = Math.Max(0, envelope.RoundTripTimeMs);
                 room.LastActivityAt = _clock.UtcNow;
 
@@ -812,18 +772,14 @@ namespace Emby.SyncPlay.Core
                     }
                 }
 
-                if (room.MediaTransitionState == MediaTransitionState.None &&
-                    room.State == RoomPlaybackState.Holding &&
-                    !string.Equals(room.HoldReason, "MediaSwitch", StringComparison.Ordinal) &&
-                    AllActiveMembersReady(room))
+                if (releaseCommand == null)
                 {
-                    room.State = room.StateBeforeHold == RoomPlaybackState.Paused
-                        ? RoomPlaybackState.Paused : RoomPlaybackState.Playing;
-                    room.ReferenceUnixMs = nowMs;
-                    room.Revision++;
-                    releaseSessionIds = room.Members.Values.Select(candidate => candidate.SessionId).ToList();
-                    releaseCommand = BuildCommand(room, room.State == RoomPlaybackState.Playing ? "Resume" : "Pause", member.SessionId, nowMs);
-                    releaseCommand.ExecuteAtUnixMs = nowMs + CalculateResumeLeadMs(room);
+                    releaseCommand = UpdateBufferingState(room, member.SessionId, nowMs);
+                    if (releaseCommand != null)
+                    {
+                        releaseSessionIds = room.Members.Values.Where(candidate => candidate.IsActive)
+                            .Select(candidate => candidate.SessionId).ToList();
+                    }
                 }
 
                 if (mediaStateChanged && releaseCommand == null)
@@ -851,7 +807,7 @@ namespace Emby.SyncPlay.Core
             if (releaseCommand != null)
             {
                 await Task.WhenAll(releaseSessionIds.Select(id =>
-                    _commandSink.SendAsync(id, "SyncPlayCommand", releaseCommand, cancellationToken)))
+                    SendCommandAsync(room, id, releaseCommand, cancellationToken)))
                     .ConfigureAwait(false);
             }
 
@@ -862,64 +818,10 @@ namespace Emby.SyncPlay.Core
 
             if (correction != null)
             {
-                await _commandSink.SendAsync(member.SessionId, "SyncPlayCommand", correction, cancellationToken)
+                await SendCommandAsync(room, member.SessionId, correction, cancellationToken)
                     .ConfigureAwait(false);
             }
 
-            return true;
-        }
-
-        private async Task<bool> HandleBufferingAsync(
-            SyncPlayRoom room,
-            SyncPlayMember member,
-            SyncPlaySocketEnvelope envelope,
-            CancellationToken cancellationToken)
-        {
-            SyncPlayCommand command = null;
-            lock (room.Gate)
-            {
-                if (!IsEnvelopeForCurrentMedia(room, envelope))
-                {
-                    return false;
-                }
-
-                member.IsBuffering = envelope.IsBuffering;
-                member.IsReady = envelope.IsReady;
-                member.IsActive = envelope.IsActive;
-                room.LastActivityAt = _clock.UtcNow;
-                var nowMs = _clock.UnixTimeMilliseconds;
-
-                if (room.MediaTransitionState == MediaTransitionState.None &&
-                    member.IsActive && envelope.IsBuffering && room.State != RoomPlaybackState.Holding)
-                {
-                    room.PositionTicks = room.EstimatePositionTicks(nowMs);
-                    room.ReferenceUnixMs = nowMs;
-                    room.StateBeforeHold = room.State;
-                    room.State = RoomPlaybackState.Holding;
-                    room.Revision++;
-                    command = BuildCommand(room, "Hold", member.SessionId, nowMs);
-                }
-                else if (room.MediaTransitionState == MediaTransitionState.None &&
-                    !envelope.IsBuffering && room.State == RoomPlaybackState.Holding &&
-                    !string.Equals(room.HoldReason, "MediaSwitch", StringComparison.Ordinal) &&
-                    AllActiveMembersReady(room))
-                {
-                    room.State = room.StateBeforeHold == RoomPlaybackState.Paused
-                        ? RoomPlaybackState.Paused
-                        : RoomPlaybackState.Playing;
-                    room.ReferenceUnixMs = nowMs;
-                    room.Revision++;
-                    command = BuildCommand(room, room.State == RoomPlaybackState.Playing ? "Resume" : "Pause", member.SessionId, nowMs);
-                    command.ExecuteAtUnixMs = nowMs + CalculateResumeLeadMs(room);
-                }
-            }
-
-            if (command != null)
-            {
-                await BroadcastCommandAsync(room, command, null, cancellationToken).ConfigureAwait(false);
-            }
-
-            await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
             return true;
         }
 
@@ -933,11 +835,9 @@ namespace Emby.SyncPlay.Core
             SyncPlayCommand catchUpCommand = null;
             SyncPlayCommand catchUpResumeCommand = null;
             List<string> releaseSessionIds = null;
-            lock (room.Gate)
+            lock (_gate)
             {
-                if (room.ItemId <= 0 || room.MediaTransitionState == MediaTransitionState.AwaitingHostPlayback ||
-                    (envelope.MediaEpoch > 0 && envelope.MediaEpoch != room.MediaEpoch) ||
-                    (envelope.ItemId > 0 && envelope.ItemId != room.ItemId))
+                if (!TryAcceptEvent(room, member, envelope, false))
                 {
                     return false;
                 }
@@ -978,16 +878,16 @@ namespace Emby.SyncPlay.Core
             if (releaseCommand != null)
             {
                 await Task.WhenAll(releaseSessionIds.Select(id =>
-                    _commandSink.SendAsync(id, "SyncPlayCommand", releaseCommand, cancellationToken)))
+                    SendCommandAsync(room, id, releaseCommand, cancellationToken)))
                     .ConfigureAwait(false);
             }
             else if (catchUpCommand != null)
             {
-                await _commandSink.SendAsync(member.SessionId, "SyncPlayCommand", catchUpCommand, cancellationToken)
+                await SendCommandAsync(room, member.SessionId, catchUpCommand, cancellationToken)
                     .ConfigureAwait(false);
                 if (catchUpResumeCommand != null)
                 {
-                    await _commandSink.SendAsync(member.SessionId, "SyncPlayCommand", catchUpResumeCommand, cancellationToken)
+                    await SendCommandAsync(room, member.SessionId, catchUpResumeCommand, cancellationToken)
                         .ConfigureAwait(false);
                 }
             }
@@ -1003,7 +903,7 @@ namespace Emby.SyncPlay.Core
         {
             SyncPlayCommand command = null;
             List<string> sessionIds = null;
-            lock (room.Gate)
+            lock (_gate)
             {
                 if (room.MediaTransitionState == MediaTransitionState.LoadingMembers && AllMediaMembersReady(room))
                 {
@@ -1019,26 +919,10 @@ namespace Emby.SyncPlay.Core
             if (command != null)
             {
                 await Task.WhenAll(sessionIds.Select(id =>
-                    _commandSink.SendAsync(id, "SyncPlayCommand", command, cancellationToken)))
+                    SendCommandAsync(room, id, command, cancellationToken)))
                     .ConfigureAwait(false);
                 await BroadcastStateAsync(room, cancellationToken).ConfigureAwait(false);
             }
-        }
-
-        private Task SendClockPongAsync(
-            SyncPlayMember member,
-            SyncPlaySocketEnvelope envelope,
-            CancellationToken cancellationToken)
-        {
-            var received = _clock.UnixTimeMilliseconds;
-            var pong = new ClockPong
-            {
-                EventId = envelope.EventId,
-                ClientUnixMs = envelope.ClientUnixMs,
-                ServerReceiveUnixMs = received,
-                ServerSendUnixMs = _clock.UnixTimeMilliseconds
-            };
-            return _commandSink.SendAsync(member.SessionId, "SyncPlayClockPong", pong, cancellationToken);
         }
 
         private async Task BroadcastCommandAsync(
@@ -1048,7 +932,7 @@ namespace Emby.SyncPlay.Core
             CancellationToken cancellationToken)
         {
             List<string> sessionIds;
-            lock (room.Gate)
+            lock (_gate)
             {
                 sessionIds = room.Members.Keys
                     .Where(id => !string.Equals(id, excludedSessionId, StringComparison.OrdinalIgnoreCase))
@@ -1056,14 +940,14 @@ namespace Emby.SyncPlay.Core
             }
 
             var sends = sessionIds.Select(id =>
-                _commandSink.SendAsync(id, "SyncPlayCommand", command, cancellationToken));
+                SendCommandAsync(room, id, command, cancellationToken));
             await Task.WhenAll(sends).ConfigureAwait(false);
         }
 
         private async Task BroadcastStateAsync(SyncPlayRoom room, CancellationToken cancellationToken)
         {
             List<string> sessionIds;
-            lock (room.Gate)
+            lock (_gate)
             {
                 sessionIds = room.Members.Keys.ToList();
             }
@@ -1071,7 +955,7 @@ namespace Emby.SyncPlay.Core
             var sends = sessionIds.Select(id =>
             {
                 RoomDto state;
-                lock (room.Gate)
+                lock (_gate)
                 {
                     state = MapRoom(room, id);
                 }
@@ -1092,8 +976,8 @@ namespace Emby.SyncPlay.Core
                 ItemId = room.ItemId,
                 ItemName = room.ItemName,
                 PositionTicks = room.EstimatePositionTicks(nowMs),
-                ReferenceUnixMs = nowMs,
-                ExecuteAtUnixMs = nowMs,
+                ReferenceUnixMs = Math.Max(nowMs, room.ReferenceUnixMs),
+                ExecuteAtUnixMs = Math.Max(nowMs, room.ReferenceUnixMs),
                 State = room.State.ToString(),
                 SourceSessionId = sourceSessionId,
                 Reason = room.HoldReason
@@ -1121,12 +1005,14 @@ namespace Emby.SyncPlay.Core
             return new RoomDto
             {
                 Code = room.Code,
+                MemberToken = currentMember?.Token,
+                ServerUnixMs = nowMs,
                 Name = room.Name,
                 ItemId = room.ItemId,
                 ItemName = room.ItemName,
                 State = room.State.ToString(),
                 PositionTicks = room.EstimatePositionTicks(nowMs),
-                ReferenceUnixMs = nowMs,
+                ReferenceUnixMs = Math.Max(nowMs, room.ReferenceUnixMs),
                 Revision = room.Revision,
                 MediaEpoch = room.MediaEpoch,
                 MediaTransitionState = room.MediaTransitionState.ToString(),
@@ -1205,29 +1091,24 @@ namespace Emby.SyncPlay.Core
 
         private bool CloseRoomInternal(SyncPlayRoom room, string reason)
         {
-            if (room == null || !_rooms.TryRemove(room.Code, out var removedRoom))
-            {
-                return false;
-            }
-
             List<SyncPlayMember> members;
-            lock (removedRoom.Gate)
+            lock (_gate)
             {
-                members = removedRoom.Members.Values.ToList();
-                removedRoom.Members.Clear();
+                if (room == null || !_rooms.TryGetValue(room.Code, out var current) || !ReferenceEquals(current, room) ||
+                    !_rooms.TryRemove(room.Code, out _)) { return false; }
+                members = room.Members.Values.ToList();
+                room.Members.Clear();
+                foreach (var member in members)
+                {
+                    _sessionRooms.TryRemove(member.SessionId, out _);
+                    _tokens.TryRemove(member.Token, out _);
+                }
             }
-
             foreach (var member in members)
             {
-                _sessionRooms.TryRemove(member.SessionId, out _);
-                _tokens.TryRemove(member.Token, out _);
-                _ = _commandSink.SendAsync(
-                    member.SessionId,
-                    "SyncPlayRoomClosed",
-                    new { Code = removedRoom.Code, Reason = reason },
-                    CancellationToken.None);
+                _ = _commandSink.SendAsync(member.SessionId, "SyncPlayRoomClosed",
+                    new { Code = room.Code, MemberToken = member.Token, Reason = reason }, CancellationToken.None);
             }
-
             return true;
         }
 
@@ -1238,7 +1119,7 @@ namespace Emby.SyncPlay.Core
         {
             var code = room.Code;
             var epoch = room.MediaEpoch;
-            if (!LeaveRoom(member.SessionId))
+            if (!LeaveRoom(member.SessionId, member.Token))
             {
                 return;
             }
@@ -1246,7 +1127,7 @@ namespace Emby.SyncPlay.Core
             await _commandSink.SendAsync(
                     member.SessionId,
                     "SyncPlayMembershipEnded",
-                    new { Code = code, Reason = "ViewerChangedMedia", MediaEpoch = epoch },
+                    new { Code = code, MemberToken = member.Token, Reason = "ViewerChangedMedia", MediaEpoch = epoch },
                     cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -1261,7 +1142,7 @@ namespace Emby.SyncPlay.Core
             room.State = room.StateBeforeHold == RoomPlaybackState.Paused
                 ? RoomPlaybackState.Paused
                 : RoomPlaybackState.Playing;
-            room.ReferenceUnixMs = nowMs;
+            room.ReferenceUnixMs = nowMs + (room.State == RoomPlaybackState.Playing ? CalculateResumeLeadMs(room) : 0);
             room.Revision++;
             room.LastActivityAt = _clock.UtcNow;
             foreach (var candidate in room.Members.Values.Where(candidate => candidate.IsMediaReady))
@@ -1277,7 +1158,7 @@ namespace Emby.SyncPlay.Core
                 room.CreatorSessionId,
                 nowMs);
             command.Reason = reason;
-            command.ExecuteAtUnixMs = nowMs + CalculateResumeLeadMs(room);
+            command.ExecuteAtUnixMs = room.ReferenceUnixMs;
             return command;
         }
 
@@ -1288,11 +1169,67 @@ namespace Emby.SyncPlay.Core
                 .All(member => member.IsMediaReady);
         }
 
+        private bool TryAcceptEvent(SyncPlayRoom room, SyncPlayMember member, SyncPlaySocketEnvelope envelope, bool control)
+        {
+            if (!_rooms.TryGetValue(room.Code, out var currentRoom) || !ReferenceEquals(currentRoom, room) ||
+                !room.Members.TryGetValue(member.SessionId, out var currentMember) || !ReferenceEquals(currentMember, member) ||
+                !IsEnvelopeForCurrentMedia(room, envelope))
+            {
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(envelope.ClientInstanceId) &&
+                !string.Equals(member.ClientInstanceId, envelope.ClientInstanceId, StringComparison.Ordinal))
+            {
+                if (member.RetiredClientInstances.Contains(envelope.ClientInstanceId)) { return false; }
+                if (!string.IsNullOrEmpty(member.ClientInstanceId)) { member.RetiredClientInstances.Add(member.ClientInstanceId); }
+                member.ClientInstanceId = envelope.ClientInstanceId;
+                member.LastClientSequence = 0;
+                member.LastStateSequence = 0;
+            }
+            var last = control ? member.LastClientSequence : member.LastStateSequence;
+            if (envelope.ClientSequence <= last) { return false; }
+            if (control) { member.LastClientSequence = envelope.ClientSequence; }
+            else { member.LastStateSequence = envelope.ClientSequence; }
+            member.LastHeartbeatUnixMs = _clock.UnixTimeMilliseconds;
+            return true;
+        }
+
+        private SyncPlayCommand UpdateBufferingState(SyncPlayRoom room, string sourceSessionId, long nowMs)
+        {
+            if (room.MediaTransitionState != MediaTransitionState.None) { return null; }
+            if (room.Members.Values.Any(member => member.IsActive && member.IsBuffering))
+            {
+                if (room.State == RoomPlaybackState.Holding) { return null; }
+                room.PositionTicks = room.EstimatePositionTicks(nowMs);
+                room.ReferenceUnixMs = nowMs;
+                room.StateBeforeHold = room.State;
+                room.State = RoomPlaybackState.Holding;
+                room.Revision++;
+                return BuildCommand(room, "Hold", sourceSessionId, nowMs);
+            }
+            if (room.State != RoomPlaybackState.Holding || !AllActiveMembersReady(room)) { return null; }
+            room.State = room.StateBeforeHold == RoomPlaybackState.Paused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing;
+            room.ReferenceUnixMs = nowMs + (room.State == RoomPlaybackState.Playing ? CalculateResumeLeadMs(room) : 0);
+            room.Revision++;
+            return BuildCommand(room, room.State == RoomPlaybackState.Playing ? "Resume" : "Pause", sourceSessionId, nowMs);
+        }
+
+        private Task SendCommandAsync(SyncPlayRoom room, string sessionId, SyncPlayCommand command, CancellationToken cancellationToken)
+        {
+            SyncPlayCommand scoped;
+            lock (_gate)
+            {
+                if (!_rooms.TryGetValue(room.Code, out var current) || !ReferenceEquals(current, room) ||
+                    !room.Members.TryGetValue(sessionId, out var member)) { return Task.CompletedTask; }
+                scoped = command.ForMember(room.Code, member.Token);
+            }
+            return _commandSink.SendAsync(sessionId, "SyncPlayCommand", scoped, cancellationToken);
+        }
+
         private static bool IsEnvelopeForCurrentMedia(SyncPlayRoom room, SyncPlaySocketEnvelope envelope)
         {
             return room.ItemId > 0 && room.MediaTransitionState != MediaTransitionState.AwaitingHostPlayback &&
-                (envelope.MediaEpoch <= 0 || envelope.MediaEpoch == room.MediaEpoch) &&
-                (envelope.ItemId <= 0 || envelope.ItemId == room.ItemId);
+                envelope.MediaEpoch == room.MediaEpoch && envelope.ItemId == room.ItemId;
         }
 
         private static PlaybackTransitionResult Result(
@@ -1398,6 +1335,7 @@ namespace Emby.SyncPlay.Core
             config.HardDriftThresholdMs = Clamp(config.HardDriftThresholdMs, config.SoftDriftThresholdMs + 20, 5000);
             config.ReadyBufferSeconds = Clamp(config.ReadyBufferSeconds, 1, 15);
             config.MaxMembersPerRoom = Clamp(config.MaxMembersPerRoom, 2, 100);
+            config.ReconnectGraceSeconds = Clamp(config.ReconnectGraceSeconds, 5, 120);
             config.EmptyRoomTimeoutMinutes = Clamp(config.EmptyRoomTimeoutMinutes, 1, 240);
             return config;
         }

@@ -99,7 +99,7 @@ test('regression: old video cannot report new media ready', async () => {
     state: {memberToken:'t', mediaEpoch:2, expectedItemId:200, room:{ItemId:200,MediaTransitionState:'LoadingMembers'}},
     getCurrentItemId: () => 100, isAwaitingMediaReady: () => true,
     getBestRtt: () => 0, TICKS_PER_SECOND:10000000,
-    sendSocket: (type,payload) => {sent = payload; return Promise.resolve(true);}
+    sendEvent: (type,payload) => {sent = payload; return Promise.resolve(true);}
   });
   c.state.video = {readyState:4,currentTime:120,paused:false,currentSrc:'/Videos/100/stream'};
   await c.sendMediaReady(c.state.video);
@@ -109,12 +109,12 @@ test('regression: old video cannot report new media ready', async () => {
   assert.equal(sent.ItemId,200);
 });
 test('regression: new membership resets room epoch', () => {
-  const c = context(['applyJoinResult','applyRoomState'], {
+  const c = context(['applyJoinResult','applyRoomState','matchesMembership'], {
     state: {memberToken:'old',mediaEpoch:3,room:{Code:'111',MediaEpoch:3,Revision:9}},
     clearRoomState: function() { c.state.room=null;c.state.mediaEpoch=0; },
     reconcileRoomPlayback:()=>{},updateTransitionTicker:()=>{},renderAll:()=>{},
   });
-  c.applyJoinResult({MemberToken:'new',Room:{Code:'222',MediaEpoch:1,Revision:1}});
+  c.applyJoinResult({MemberToken:'new',Room:{Code:'222',ItemId:0,MediaEpoch:1,Revision:1,MediaTransitionState:'AwaitingHostPlayback'}});
   assert.equal(c.state.memberToken,'new');
   assert.equal(c.state.room.Code,'222');
 });
@@ -124,6 +124,7 @@ test('regression: load alignment preserves local pause', () => {
   const c = context(['scheduleLoadAlignment'], {
     state:{video,loadAlignmentGeneration:0},window:{setTimeout: fn => queue.push(fn)},
     getCommandTargetSeconds: () => 10,
+    isCurrentMediaRequest:()=>true,isExpectedMedia:()=>true,serverNow:()=>10000,
   });
   c.scheduleLoadAlignment(video,{State:'Playing'});
   video.paused=true;
@@ -132,12 +133,12 @@ test('regression: load alignment preserves local pause', () => {
 });
 test('regression: old HTTP response is ignored after membership changes', async () => {
   let resolve, applied;
-  const c = context(['sendSocket'], {
+  const c = context(['sendEvent'], {
     state:{apiClient:{},memberToken:'old',room:{Code:'111'},connectionOnline:true},
     getClientInstanceId: () => 'page',apiRequest: () => new Promise(r => resolve=r),
     applyRoomState: room => applied=room,renderAll: () => {},
   });
-  const pending=c.sendSocket('SyncPlayHeartbeat',{});
+  const pending=c.sendEvent('SyncPlayHeartbeat',{});
   c.state.memberToken='new';c.state.room={Code:'222'};
   resolve({Accepted:true,Room:{Code:'111',MediaEpoch:5}});
   await pending;
@@ -158,7 +159,7 @@ test('control retry cannot cross room membership', async () => {
   const queue=[];
   let requests=0;
   const c=context(['sendControlEvent'],{state:{memberToken:'a'},
-    sendSocket:()=>{requests++;return Promise.resolve(false);},
+    sendEvent:()=>{requests++;return Promise.resolve(false);},
     window:{setTimeout:fn=>queue.push(fn)}});
   const pending=c.sendControlEvent({Kind:'Pause'});
   await Promise.resolve();

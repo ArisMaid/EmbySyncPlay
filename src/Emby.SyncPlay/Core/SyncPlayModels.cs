@@ -21,8 +21,7 @@ namespace Emby.SyncPlay.Core
     {
         Play,
         Pause,
-        Seek,
-        Stop
+        Seek
     }
 
     public sealed class SyncPlayMember
@@ -35,6 +34,7 @@ namespace Emby.SyncPlay.Core
         public string ClientInstanceId { get; set; }
         public HashSet<string> RetiredClientInstances { get; } = new HashSet<string>(StringComparer.Ordinal);
         public long LastClientSequence { get; set; }
+        public long LastStateSequence { get; set; }
         public long LastHeartbeatUnixMs { get; set; }
         public long PositionTicks { get; set; }
         public bool IsPaused { get; set; }
@@ -57,7 +57,6 @@ namespace Emby.SyncPlay.Core
         public SyncPlayRoom()
         {
             Members = new Dictionary<string, SyncPlayMember>(StringComparer.OrdinalIgnoreCase);
-            Gate = new object();
         }
 
         public string Code { get; set; }
@@ -76,11 +75,9 @@ namespace Emby.SyncPlay.Core
         public long LoadRetryAtUnixMs { get; set; }
         public bool LoadRetrySent { get; set; }
         public string HoldReason { get; set; }
-        public long PreviousItemId { get; set; }
         public DateTimeOffset CreatedAt { get; set; }
         public DateTimeOffset LastActivityAt { get; set; }
         public Dictionary<string, SyncPlayMember> Members { get; }
-        public object Gate { get; }
 
         public long EstimatePositionTicks(long unixMs)
         {
@@ -111,6 +108,8 @@ namespace Emby.SyncPlay.Core
 
     public sealed class RoomDto
     {
+        public string MemberToken { get; set; }
+        public long ServerUnixMs { get; set; }
         public string Code { get; set; }
         public string Name { get; set; }
         public long ItemId { get; set; }
@@ -158,7 +157,6 @@ namespace Emby.SyncPlay.Core
         public bool IsActive { get; set; }
         public int RoundTripTimeMs { get; set; }
         public long ClientUnixMs { get; set; }
-        public long ClientMonotonicMs { get; set; }
         public long MediaEpoch { get; set; }
         public long ItemId { get; set; }
         public string PlaySessionId { get; set; }
@@ -166,6 +164,17 @@ namespace Emby.SyncPlay.Core
 
     public sealed class SyncPlayCommand
     {
+        public string RoomCode { get; set; }
+        public string MemberToken { get; set; }
+
+        internal SyncPlayCommand ForMember(string roomCode, string token)
+        {
+            var copy = (SyncPlayCommand)MemberwiseClone();
+            copy.RoomCode = roomCode;
+            copy.MemberToken = token;
+            return copy;
+        }
+
         public string EventId { get; set; }
         public string Kind { get; set; }
         public long RoomRevision { get; set; }
@@ -178,14 +187,6 @@ namespace Emby.SyncPlay.Core
         public string State { get; set; }
         public string SourceSessionId { get; set; }
         public string Reason { get; set; }
-    }
-
-    public sealed class ClockPong
-    {
-        public string EventId { get; set; }
-        public long ClientUnixMs { get; set; }
-        public long ServerReceiveUnixMs { get; set; }
-        public long ServerSendUnixMs { get; set; }
     }
 
     public sealed class SyncPlayEventResult
