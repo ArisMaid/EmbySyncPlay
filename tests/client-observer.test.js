@@ -729,6 +729,7 @@ test("Load alignment retries after Emby replaces the media source", () => {
         "window",
         "getValue",
         "getCommandTargetSeconds",
+        "getPlaybackPositionSeconds",
         "alignVideo",
         "restorePlaybackRate", "isCurrentMediaRequest", "isExpectedMedia", "serverNow",
         "return (" + functionSource + ");"
@@ -738,6 +739,7 @@ test("Load alignment retries after Emby replaces the media source", () => {
         { setTimeout: callback => callbacks.push(callback) },
         (object, pascalName, camelName) => object[pascalName] !== undefined ? object[pascalName] : object[camelName],
         () => 12,
+        targetVideo => targetVideo.currentTime,
         (targetVideo, seconds) => { aligned.push(seconds); targetVideo.currentTime = seconds; },
         () => {}, () => true, () => true, () => now
     );
@@ -787,7 +789,7 @@ test("Load commands keep the newest room anchor and ignore duplicate delivery", 
     const newer = { MediaEpoch: 2, RoomRevision: 9, PositionTicks: 100000000, ReferenceUnixMs: 5100 };
     assert.equal(rememberLoadCommand(newer), true);
     assert.equal(state.lastLoadCommand, newer);
-    assert.equal(state.loadCommandExpiresAt, 12250);
+    assert.equal(state.loadCommandExpiresAt, 20250);
 });
 
 test("sync surfaces animate without display-none teardown", () => {

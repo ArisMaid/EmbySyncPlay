@@ -41,6 +41,7 @@ namespace Emby.SyncPlay.Api
     }
 
     [Route("/SyncPlay/Rooms/{Code}", "DELETE")]
+    [Route("/SyncPlay/Rooms/{Code}/Close", "POST")]
     public sealed class CloseRoomRequest : IReturn<bool>
     {
         public string MemberToken { get; set; }
@@ -125,6 +126,8 @@ namespace Emby.SyncPlay.Api
             if (string.IsNullOrWhiteSpace(request.MemberToken)) { throw new ArgumentException("Membership token is required."); }
             return SyncPlayRuntime.Rooms.LeaveRoom(GetCurrentSession().Id, request.MemberToken);
         }
+
+        public object Post(CloseRoomRequest request) => Delete(request);
 
         public object Delete(CloseRoomRequest request)
         {

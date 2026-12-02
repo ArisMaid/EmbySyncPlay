@@ -46,4 +46,56 @@ public class CreateRoomApiTests
             Assert.False(string.IsNullOrEmpty(result.MemberToken));
         } finally {Set("Rooms",null);Set("Sessions",null);Set("Authorization",null);}
     }
+
+    [Fact]
+    public async Task PostAndDeleteCloseRoomUseTheSameTokenAndCreatorChecks()
+    {
+        var routes = typeof(CloseRoomRequest).GetCustomAttributes<RouteAttribute>();
+        Assert.Contains(routes, route => route.Path == "/SyncPlay/Rooms/{Code}/Close" && route.Verbs == "POST");
+        Assert.Contains(routes, route => route.Path == "/SyncPlay/Rooms/{Code}" && route.Verbs == "DELETE");
+
+        var runtime = typeof(SyncPlayService).Assembly.GetType("Emby.SyncPlay.Runtime.SyncPlayRuntime");
+        void Set(string name, object value) => runtime.GetProperty(name).SetValue(null, value);
+        var rooms = new RoomManager(new Clock(), new Sink(), () => new PluginConfiguration());
+        var host = new SessionInfo { Id = "host", InternalDeviceId = 42, UserId = "host" };
+        var guest = new SessionInfo { Id = "guest", InternalDeviceId = 43, UserId = "guest" };
+        var deviceId = host.InternalDeviceId;
+        try
+        {
+            Set("Rooms", rooms);
+            Set("Sessions", Proxy<ISessionManager>((method, args) =>
+                method.Name == "get_Sessions" ? new[] { host, guest } : null));
+            Set("Authorization", Proxy<IAuthorizationContext>((method, args) =>
+                new AuthorizationInfo { DeviceId = deviceId }));
+            var service = new SyncPlayService { Request = Proxy<IRequest>((method, args) => null) };
+            Func<CloseRoomRequest, object>[] closeHandlers = { service.Post, service.Delete };
+            foreach (var close in closeHandlers)
+            {
+                var created = rooms.CreateRoom(new SessionDescriptor { SessionId = host.Id, UserId = host.UserId },
+                    42, "Media", 0, false, null);
+                var joined = await rooms.JoinRoomAsync(created.Room.Code,
+                    new SessionDescriptor { SessionId = guest.Id, UserId = guest.UserId }, CancellationToken.None);
+                var request = new CloseRoomRequest { Code = created.Room.Code, MemberToken = " " };
+                Assert.Equal("Membership token is required.", Assert.Throws<ArgumentException>(() => close(request)).Message);
+
+                deviceId = guest.InternalDeviceId;
+                request.MemberToken = joined.MemberToken;
+                Assert.Throws<UnauthorizedAccessException>(() => close(request));
+
+                deviceId = host.InternalDeviceId;
+                Assert.False(Assert.IsType<bool>(close(request)));
+                Assert.NotNull(rooms.GetStatus(host.Id));
+                request.MemberToken = created.MemberToken;
+                Assert.True(Assert.IsType<bool>(close(request)));
+                Assert.Null(rooms.GetStatus(host.Id));
+                Assert.Null(rooms.GetStatus(guest.Id));
+            }
+        }
+        finally
+        {
+            Set("Rooms", null);
+            Set("Sessions", null);
+            Set("Authorization", null);
+        }
+    }
 }

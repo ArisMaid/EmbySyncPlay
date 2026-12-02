@@ -22,7 +22,9 @@ function fixture() {
         console: { warn() {}, debug() {}, error() {} }, Promise });
     const hook = 'renderAll=function(){};showNotice=function(m){messages.push(m);};setPanelMessage=showNotice;' +
         'globalThis.client={state,applyCommand,clearRoomState,applyJoinResult,onServerMessage,playExpectedMedia,joinRoom,' +
-        'recordClockSample,copyInviteLink,applyRoomState,sendHeartbeat,pollRoomState,sendControl,apiRequest,beginLocalSeek};';
+        'closeRoom,recordClockSample,copyInviteLink,applyRoomState,sendHeartbeat,pollRoomState,sendControl,apiRequest,' +
+        'beginLocalSeek,finishLocalSeek,isExpectedMedia,getCurrentItemId,getPlaybackPositionSeconds,alignVideo,' +
+        'reconcileRoomPlayback,scheduleLoadAlignment,openRoomPlayback,getInviteCode,executeCommand};';
     assert.match(source, /waitForEmby\(\);\s*\}\)\(\);\s*$/);
     vm.runInContext(source.replace(/    waitForEmby\(\);\s*\}\)\(\);\s*$/, hook + '})();'), context);
     const client = context.client;
@@ -189,4 +191,153 @@ test('acknowledged local controls release protection promptly without changing a
     resolve({Accepted:true});
     await second;
     assert.equal(c.state.localControlUntil,0);
+});
+
+test('real Emby playbackManager APIs identify HLS blob and STRM streams', async () => {
+    const f = fixture(), c = f.client;
+    const sent = [];
+    f.video.currentSrc = 'blob:https://emby.local/hls-session';
+    f.video.paused = false;
+    c.state.room.State = 'Playing';
+    c.state.activeParticipant = true;
+    c.state.playbackManager = {
+        getPlayerInfo: () => ({ name: 'Html Video Player', id: 'htmlvideoplayer', isLocalPlayer: true, supportedCommands: [] }),
+        currentItem: () => ({ Id: '42', Name: 'Episode 1' }),
+        getPlayerState: () => ({ NowPlayingItem: { Id: '42' }, PlayState: { PositionTicks: 100000000, PlayMethod: 'DirectStream' } })
+    };
+    c.state.apiClient = {
+        getUrl: p => p,
+        ajax: async opts => { sent.push(JSON.parse(opts.data)); return { Accepted: true, Room: c.state.room }; }
+    };
+    assert.equal(c.getCurrentItemId(), 42);
+    assert.equal(c.isExpectedMedia(f.video), true);
+    await c.sendHeartbeat();
+    f.video.paused = true;
+    await c.sendControl('Pause');
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].Data.Kind, 'Pause');
+});
+
+test('transcoding offset maps absolute playback time and delegates out-of-window seeks to playbackManager.seek', () => {
+    const f = fixture(), c = f.client;
+    const managerSeeks = [];
+    f.video.currentSrc = 'blob:https://emby.local/transcode';
+    f.video.currentTime = 5;
+    f.video.duration = 60;
+    c.state.playbackManager = {
+        currentItem: () => ({ Id: '42' }),
+        getPlayerState: () => ({
+            NowPlayingItem: { Id: '42', RunTimeTicks: 3600 * 1e7 },
+            PlayState: { PositionTicks: 1205 * 1e7, PlayMethod: 'Transcode' }
+        }),
+        seek: ticks => managerSeeks.push(ticks)
+    };
+    assert.equal(c.getPlaybackPositionSeconds(f.video), 1205);
+    c.alignVideo(f.video, 1220, true);
+    assert.equal(f.video.currentTime, 20);
+    assert.equal(managerSeeks.length, 0);
+    c.alignVideo(f.video, 1800, true);
+    assert.deepEqual(managerSeeks, [1800 * 1e7]);
+});
+
+test('paused keyframe drift does not loop suppressUntil and block user play', async () => {
+    const f = fixture(), c = f.client;
+    const sent = [];
+    Object.defineProperty(f.video, 'currentTime', { get: () => 119.5, set: () => {} });
+    c.state.activeParticipant = true;
+    c.state.room.State = 'Paused';
+    c.state.room.PositionTicks = 120 * 1e7;
+    c.state.apiClient = {
+        getUrl: p => p,
+        ajax: async opts => { sent.push(JSON.parse(opts.data)); return { Accepted: true, Room: c.state.room }; }
+    };
+    for (let i = 0; i < 4; i++) {
+        c.reconcileRoomPlayback(c.state.room, c.state.room, 'http-event');
+        await f.advance(250);
+    }
+    assert.equal(f.video.pauses, 1);
+    f.video.paused = false;
+    const accepted = await c.sendControl('Play');
+    assert.equal(accepted, true);
+    assert.equal(sent.at(-1).Data.Kind, 'Play');
+});
+
+test('paused room load blocks automatic Emby play and keyframe snap suppresses seek echo', async () => {
+    const f = fixture(), c = f.client;
+    const sent = [];
+    c.state.apiClient = {
+        getUrl: p => p,
+        ajax: async opts => { sent.push(JSON.parse(opts.data)); return { Accepted: true, Room: c.state.room }; }
+    };
+    f.video.readyState = 0;
+    f.video.paused = true;
+    c.state.activeParticipant = false;
+    c.state.room.IsCurrentMemberMediaLoading = true;
+    c.scheduleLoadAlignment(f.video, f.command({ Kind: 'Load', State: 'Paused' }));
+    await f.advance(200);
+    f.video.readyState = 3;
+    f.video.paused = false;
+    assert.equal(await c.sendControl('Play'), false);
+    assert.equal(f.video.paused, true);
+    assert.equal(sent.length, 0);
+
+    c.state.activeParticipant = true;
+    c.state.room.IsCurrentMemberMediaLoading = false;
+    c.state.room.State = 'Playing';
+    let pos = 10;
+    Object.defineProperty(f.video, 'currentTime', { get: () => pos, set: v => { pos = v - 1.2; } });
+    c.alignVideo(f.video, 600, true);
+    c.beginLocalSeek(f.video);
+    c.finishLocalSeek(f.video);
+    await Promise.resolve();
+    assert.equal(sent.length, 0);
+});
+
+test('join calibrates initial clock offset, creator media switch avoids self-reload, and close uses POST', async () => {
+    const f = fixture(), c = f.client;
+    const calls = [];
+    let playedStartTicks = null;
+    let playCalls = 0;
+    c.clearRoomState();
+    c.state.video = null;
+    c.state.playbackManager = {
+        play: async opts => { playCalls++; playedStartTicks = opts.startPositionTicks; }
+    };
+    c.state.apiClient = {
+        getUrl: p => p,
+        getCurrentUserId: () => 'u1',
+        getItem: async (_u, id) => ({ Id: id }),
+        ajax: async opts => {
+            calls.push({ url: opts.url, method: opts.type, data: opts.data ? JSON.parse(opts.data) : null });
+            if (opts.url.includes('/Join')) {
+                return {
+                    MemberToken: 'tok-join',
+                    Room: {
+                        Code: '321', MemberToken: 'tok-join', ItemId: 42, MediaEpoch: 1, Revision: 2,
+                        State: 'Playing', MediaTransitionState: 'None',
+                        PositionTicks: 600 * 1e7, ReferenceUnixMs: 2000, ServerUnixMs: 2000
+                    }
+                };
+            }
+            return true;
+        }
+    };
+    await c.joinRoom('321');
+    assert.equal(c.state.clockOffsetMs, -8000);
+    assert.equal(playedStartTicks, 600 * 1e7);
+    assert.equal(playCalls, 1);
+
+    // Creator media switch over HTTP must not invoke playExpectedMedia again.
+    c.state.room.IsCreator = true;
+    c.applyRoomState({
+        ...c.state.room, ItemId: 84, MediaEpoch: 2, Revision: 3,
+        State: 'Holding', MediaTransitionState: 'LoadingMembers', IsCreator: true
+    }, 'http');
+    assert.equal(playCalls, 1);
+
+    await c.closeRoom();
+    const closeCall = calls.find(item => item.url.includes('/Close'));
+    assert.ok(closeCall);
+    assert.equal(closeCall.method, 'POST');
+    assert.equal(closeCall.data.MemberToken, 'tok-join');
 });

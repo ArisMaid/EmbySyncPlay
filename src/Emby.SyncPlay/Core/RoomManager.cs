@@ -655,20 +655,24 @@ namespace Emby.SyncPlay.Core
                 }
 
                 var nowMs = _clock.UnixTimeMilliseconds;
+                var seekingWhileHolding = room.State == RoomPlaybackState.Holding && kind == SyncControlKind.Seek;
                 // The browser reports the position when the local control event
                 // is emitted, while this request is handled a little later. For
                 // controls that leave playback running, keep the room anchor at
                 // the position reached when the server accepts the request.
-                room.PositionTicks = EstimateControlPositionTicks(member, envelope, kind, nowMs);
+                room.PositionTicks = seekingWhileHolding
+                    ? Math.Max(0, envelope.PositionTicks)
+                    : EstimateControlPositionTicks(member, envelope, kind, nowMs);
                 room.ReferenceUnixMs = nowMs;
                 room.LastActivityAt = _clock.UtcNow;
                 room.Revision++;
-                room.State = kind == SyncControlKind.Pause
+                room.StateBeforeHold = kind == SyncControlKind.Pause || envelope.IsPaused
                     ? RoomPlaybackState.Paused
-                    : kind == SyncControlKind.Play || kind == SyncControlKind.Seek
-                        ? (envelope.IsPaused ? RoomPlaybackState.Paused : RoomPlaybackState.Playing)
-                        : room.State;
-                room.StateBeforeHold = room.State;
+                    : RoomPlaybackState.Playing;
+                if (!seekingWhileHolding || AllActiveMembersReady(room))
+                {
+                    room.State = room.StateBeforeHold;
+                }
                 member.PositionTicks = room.PositionTicks;
                 member.IsPaused = room.State != RoomPlaybackState.Playing;
                 command = BuildCommand(room, kind.ToString(), member.SessionId, nowMs);
@@ -787,8 +791,12 @@ namespace Emby.SyncPlay.Core
                     room.Revision++;
                 }
 
+                var oneWayDelayMs = room.State == RoomPlaybackState.Playing
+                    ? Math.Max(0, member.RoundTripTimeMs / 2)
+                    : 0;
+                var effectivePositionTicks = member.PositionTicks + (oneWayDelayMs * TimeSpan.TicksPerMillisecond);
                 var expectedTicks = room.EstimatePositionTicks(nowMs);
-                member.DriftMs = (int)((member.PositionTicks - expectedTicks) / TimeSpan.TicksPerMillisecond);
+                member.DriftMs = (int)((effectivePositionTicks - expectedTicks) / TimeSpan.TicksPerMillisecond);
                 var configuration = GetConfiguration();
                 var hardThreshold = configuration.HardDriftThresholdMs;
                 if (room.MediaTransitionState == MediaTransitionState.None &&
@@ -1311,9 +1319,14 @@ namespace Emby.SyncPlay.Core
 
         private static bool AllActiveMembersReady(SyncPlayRoom room)
         {
-            return room.Members.Values
-                .Where(member => member.IsActive)
-                .All(member => member.IsReady && !member.IsBuffering);
+            var hasActive = false;
+            foreach (var member in room.Members.Values)
+            {
+                if (!member.IsActive) { continue; }
+                hasActive = true;
+                if (!member.IsReady || member.IsBuffering) { return false; }
+            }
+            return hasActive;
         }
 
         private static long CalculateResumeLeadMs(SyncPlayRoom room)

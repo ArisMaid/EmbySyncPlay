@@ -74,6 +74,11 @@
         localControlId: null,
         programmaticSeekTarget: null,
         programmaticSeekUntil: 0,
+        programmaticSeekPending: false,
+        programmaticSeekStartedAt: 0,
+        lastPausedAlignKey: null,
+        loadAlignmentActive: false,
+        initialInviteCode: "",
         originalPlaybackRate: 1,
         nudgeTimer: null,
         connectionOnline: true,
@@ -105,6 +110,8 @@
         switchTimeout: "房主长时间未播放新媒体，房间已关闭"
     };
 
+    state.initialInviteCode = parseInviteCode(window.location && window.location.hash);
+
     function waitForEmby() {
         if (!window.ApiClient || !window.Events || !document.body ||
             !window.ApiClient.accessToken || !window.ApiClient.accessToken()) {
@@ -127,7 +134,9 @@
         const link = document.createElement("link");
         link.id = "syncPlay-client-css";
         link.rel = "stylesheet";
-        link.href = "/web/configurationpage?name=syncplayclientcss&v=1.5.10";
+        link.href = state.apiClient && typeof state.apiClient.getUrl === "function"
+            ? state.apiClient.getUrl("SyncPlay/Client.css", { v: "1.5.10" })
+            : "/web/configurationpage?name=syncplayclientcss&v=1.5.10";
         document.head.appendChild(link);
     }
 
@@ -968,6 +977,15 @@
         }
     }
 
+    function recordResponseClockSample(room, startedMono, startedUnix) {
+        const serverReference = Number(getValue(room, "ServerUnixMs", "serverUnixMs") || 0);
+        if (serverReference > 0 && Number.isFinite(startedMono) && Number.isFinite(startedUnix)) {
+            const receivedUnix = Date.now();
+            const rtt = Math.max(0, Math.round(performance.now() - startedMono));
+            recordClockSample(rtt, serverReference - ((startedUnix + receivedUnix) / 2));
+        }
+    }
+
     async function createRoom(source) {
         if (state.membershipActionPending) { return; }
         state.membershipActionPending = true;
@@ -975,10 +993,15 @@
         setPanelMessage("正在创建房间…");
         try {
             const video = state.video;
-            applyJoinResult(await apiRequest("SyncPlay/Rooms", "POST", {
-                PositionTicks: video ? Math.round(video.currentTime * TICKS_PER_SECOND) : null,
+            const startedMono = performance.now();
+            const startedUnix = Date.now();
+            const positionSeconds = video ? getPlaybackPositionSeconds(video) : null;
+            const result = await apiRequest("SyncPlay/Rooms", "POST", {
+                PositionTicks: positionSeconds !== null ? Math.round(positionSeconds * TICKS_PER_SECOND) : null,
                 IsPaused: video ? video.paused : null
-            }));
+            });
+            applyJoinResult(result);
+            recordResponseClockSample(getValue(result, "Room", "room"), startedMono, startedUnix);
             state.activeParticipant = Number(getValue(state.room, "ItemId", "itemId") || 0) > 0;
             startRealtime();
         } catch (error) {
@@ -1000,8 +1023,11 @@
         setActionPending(source, true);
         setPanelMessage(text.joining);
         try {
+            const startedMono = performance.now();
+            const startedUnix = Date.now();
             const result = await apiRequest("SyncPlay/Rooms/" + encodeURIComponent(code) + "/Join", "POST", {});
             applyJoinResult(result);
+            recordResponseClockSample(getValue(result, "Room", "room"), startedMono, startedUnix);
             state.activeParticipant = false;
             clearInviteFragment();
             startRealtime();
@@ -1064,7 +1090,7 @@
         if (!code || state.membershipActionPending) { return; }
         state.membershipActionPending = true;
         try {
-            await apiRequest("SyncPlay/Rooms/" + encodeURIComponent(code), "DELETE", { MemberToken: token });
+            await apiRequest("SyncPlay/Rooms/" + encodeURIComponent(code) + "/Close", "POST", { MemberToken: token });
             if (state.memberToken === token) { clearRoomState(); }
         } catch (error) {
             showError(error);
@@ -1092,9 +1118,12 @@
 
     async function refreshStatus() {
         try {
+            const startedMono = performance.now();
+            const startedUnix = Date.now();
             const result = await apiRequest(getStatusPath(), "GET");
             if (result && getValue(result, "Room", "room")) {
                 applyJoinResult(result);
+                recordResponseClockSample(getValue(result, "Room", "room"), startedMono, startedUnix);
                 startRealtime();
                 if (!isExpectedMedia(state.video)) { await openRoomPlayback(state.room); }
             }
@@ -1118,6 +1147,10 @@
         state.readyBufferSeconds = Number(getValue(result, "ReadyBufferSeconds", "readyBufferSeconds") || 2);
         const room = getValue(result, "Room", "room");
         if (room) {
+            const serverReference = Number(getValue(room, "ServerUnixMs", "serverUnixMs") || 0);
+            if (serverReference > 0 && (!state.clockSamples || state.clockSamples.length === 0)) {
+                recordClockSample(9999, serverReference - Date.now());
+            }
             const initial = !state.room;
             if (initial) { state.room = Object.assign({}, room, { MemberToken: nextToken }); }
             applyRoomState(Object.assign({}, room, { MemberToken: nextToken }), initial ? "joined" : "http");
@@ -1143,6 +1176,7 @@
         state.lastLoadCommand = null;
         state.loadCommandExpiresAt = 0;
         state.loadAlignmentGeneration += 1;
+        state.loadAlignmentActive = false;
         state.localSeekInProgress = false;
         state.localSeekDeadline = 0;
         state.seekCommitUntil = 0;
@@ -1151,6 +1185,9 @@
         state.clientInstanceId = null;
         state.programmaticSeekTarget = null;
         state.programmaticSeekUntil = 0;
+        state.programmaticSeekPending = false;
+        state.programmaticSeekStartedAt = 0;
+        state.lastPausedAlignKey = null;
         window.clearInterval(state.transitionTicker);
         state.transitionTicker = null;
         stopRealtime();
@@ -1198,8 +1235,10 @@
 
     async function pollRoomState() {
         const token = state.memberToken;
+        const heartbeatActive = Boolean(state.video && isExpectedMedia(state.video));
+        const minPollGapMs = heartbeatActive ? 1500 : 900;
         if (!token || state.statusPollInFlight || performance.now() < state.retryAt ||
-            performance.now() - state.lastHttpStateAt < 1500) {
+            performance.now() - state.lastHttpStateAt < minPollGapMs) {
             return;
         }
 
@@ -1262,7 +1301,7 @@
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
-            PositionTicks: Math.round(video.currentTime * TICKS_PER_SECOND),
+            PositionTicks: Math.round(getPlaybackPositionSeconds(video) * TICKS_PER_SECOND),
             IsPaused: video.paused,
             IsBuffering: !mediaReady,
             IsReady: mediaReady,
@@ -1278,8 +1317,19 @@
     function sendControl(kind, force) {
         const video = state.video;
         const transition = getValue(state.room, "MediaTransitionState", "mediaTransitionState") || "None";
+        const roomState = getValue(state.room, "State", "state") || "Paused";
         const mediaLoadBlocked = transition !== "None" || (isLoadingNewMedia() && !canControlDuringMediaLoad(video));
-        if (!state.memberToken || !video || !isExpectedMedia(video) || mediaLoadBlocked || (!force && performance.now() < state.suppressUntil)) {
+        const blockedPausedAutoPlay = !force && kind === "Play" &&
+            (state.loadAlignmentActive || (!state.activeParticipant && isLoadingNewMedia())) &&
+            (roomState === "Paused" || roomState === "Holding");
+        if (blockedPausedAutoPlay && video && isExpectedMedia(video)) {
+            state.suppressUntil = performance.now() + 800;
+            video.pause();
+            restorePlaybackRate();
+            return Promise.resolve(false);
+        }
+        if (!state.memberToken || !video || !isExpectedMedia(video) || mediaLoadBlocked || blockedPausedAutoPlay ||
+            (!force && performance.now() < state.suppressUntil)) {
             return Promise.resolve(false);
         }
         state.localControlUntil = Math.max(state.localControlUntil, performance.now() + 3500);
@@ -1290,7 +1340,7 @@
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
             Kind: kind,
-            PositionTicks: Math.round(video.currentTime * TICKS_PER_SECOND),
+            PositionTicks: Math.round(getPlaybackPositionSeconds(video) * TICKS_PER_SECOND),
             IsPaused: video.paused,
             ClientUnixMs: Math.round(serverNow())
         };
@@ -1337,7 +1387,7 @@
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
-            PositionTicks: Math.round(video.currentTime * TICKS_PER_SECOND),
+            PositionTicks: Math.round(getPlaybackPositionSeconds(video) * TICKS_PER_SECOND),
             IsPaused: video.paused,
             IsBuffering: isBuffering,
             IsReady: !isBuffering && isVideoReady(video),
@@ -1372,7 +1422,7 @@
             ClientSequence: ++state.clientSequence,
             MediaEpoch: state.mediaEpoch,
             ItemId: getEventItemId(),
-            PositionTicks: Math.round(video.currentTime * TICKS_PER_SECOND),
+            PositionTicks: Math.round(getPlaybackPositionSeconds(video) * TICKS_PER_SECOND),
             IsPaused: video.paused,
             IsReady: true,
             IsActive: isActive,
@@ -1625,11 +1675,14 @@
             state.seekCommitUntil = 0;
             state.localControlUntil = 0;
             state.localControlId = null;
+            state.lastPausedAlignKey = null;
         }
-        if (mediaChanged && state.memberToken && state.expectedItemId > 0 && transition !== "AwaitingHostPlayback") {
+        const isCreator = getValue(room, "IsCreator", "isCreator") === true;
+        if (mediaChanged && state.memberToken && state.expectedItemId > 0 && transition !== "AwaitingHostPlayback" &&
+            !(isCreator && transition === "LoadingMembers")) {
             // If the Emby WebSocket is unavailable, reconstruct the Load
             // command from the authoritative room state and use the normal
-            // source-settling path.
+            // source-settling path. The creator already initiated playback.
             applyCommand(buildRoomCommand(room, "Load"));
         }
         reconcileRoomPlayback(room, previousRoom, source);
@@ -1671,26 +1724,37 @@
 
         const roomState = getValue(room, "State", "state") || "Paused";
         const targetSeconds = getRoomTargetTicks(room) / TICKS_PER_SECOND;
-        const driftMs = (targetSeconds - video.currentTime) * 1000;
+        const currentSeconds = getPlaybackPositionSeconds(video);
+        const driftMs = (targetSeconds - currentSeconds) * 1000;
         const previousRevision = Number(getValue(previousRoom, "Revision", "revision") || 0);
         const currentRevision = Number(getValue(room, "Revision", "revision") || 0);
         const revisionChanged = currentRevision > previousRevision;
+        const pauseAlignKey = state.mediaEpoch + ":" + currentRevision + ":" + roomState;
 
         if (roomState === "Holding") {
-            if (!video.paused || Math.abs(driftMs) > 250) {
+            if (!video.paused) {
+                state.lastPausedAlignKey = pauseAlignKey;
+                executeCommand(video, buildRoomCommand(room, "Hold"));
+            } else if (Math.abs(driftMs) > 250 && state.lastPausedAlignKey !== pauseAlignKey) {
+                state.lastPausedAlignKey = pauseAlignKey;
                 executeCommand(video, buildRoomCommand(room, "Hold"));
             }
             return;
         }
 
         if (roomState === "Paused") {
-            if (!video.paused || Math.abs(driftMs) > 250) {
+            if (!video.paused) {
+                state.lastPausedAlignKey = pauseAlignKey;
+                executeCommand(video, buildRoomCommand(room, "Pause"));
+            } else if (Math.abs(driftMs) > 250 && state.lastPausedAlignKey !== pauseAlignKey) {
+                state.lastPausedAlignKey = pauseAlignKey;
                 executeCommand(video, buildRoomCommand(room, "Pause"));
             }
             state.activeParticipant = true;
             return;
         }
 
+        state.lastPausedAlignKey = null;
         if (roomState !== "Playing" || video.readyState < 2) {
             return;
         }
@@ -1835,6 +1899,9 @@
         } else if (kind === "Seek" || kind === "Correct") {
             alignVideo(video, targetSeconds, true);
             restorePlaybackRate();
+            if (kind === "Seek" && (roomState === "Paused" || roomState === "Holding") && !video.paused) {
+                video.pause();
+            }
         } else if (kind === "Nudge") {
             nudgeVideo(video, targetSeconds);
         }
@@ -1845,12 +1912,13 @@
             return false;
         }
         state.lastLoadCommand = command;
-        state.loadCommandExpiresAt = performance.now() + 12000;
+        state.loadCommandExpiresAt = performance.now() + 20000;
         return true;
     }
 
     function cancelLoadAlignment() {
         state.loadAlignmentGeneration += 1;
+        state.loadAlignmentActive = false;
         state.pendingCommand = null;
         state.lastLoadCommand = null;
         state.loadCommandExpiresAt = 0;
@@ -1939,16 +2007,89 @@
         return state.playbackManagerPromise;
     }
 
+    function getEmbyPlayerState() {
+        try {
+            if (!state.playbackManager || typeof state.playbackManager.getPlayerState !== "function") {
+                return null;
+            }
+            return state.playbackManager.getPlayerState() || null;
+        } catch (error) {
+            return null;
+        }
+    }
+
     function getCurrentItemId() {
         try {
-            const info = state.playbackManager && state.playbackManager.getPlayerInfo
-                ? state.playbackManager.getPlayerInfo()
-                : null;
-            const item = info && (info.nowPlayingItem || info.item);
-            return Number(getValue(item, "Id", "id") || 0);
+            const manager = state.playbackManager;
+            if (!manager) {
+                return 0;
+            }
+            if (typeof manager.currentItem === "function") {
+                const current = manager.currentItem();
+                const currentId = Number(getValue(current, "Id", "id") || 0);
+                if (currentId > 0) {
+                    return currentId;
+                }
+            }
+            const playerState = getEmbyPlayerState();
+            const stateItem = playerState && getValue(playerState, "NowPlayingItem", "nowPlayingItem");
+            const stateItemId = Number(getValue(stateItem, "Id", "id") || 0);
+            if (stateItemId > 0) {
+                return stateItemId;
+            }
+            const info = typeof manager.getPlayerInfo === "function" ? manager.getPlayerInfo() : null;
+            const infoItem = info && (info.nowPlayingItem || info.item);
+            return Number(getValue(infoItem, "Id", "id") || 0);
         } catch (error) {
             return 0;
         }
+    }
+
+    function getPlaybackOffsetSeconds(video) {
+        if (!video) {
+            return 0;
+        }
+        const playerState = getEmbyPlayerState();
+        const playState = playerState && getValue(playerState, "PlayState", "playState");
+        const rawTicks = playState && getValue(playState, "PositionTicks", "positionTicks");
+        const stateTicks = Number(rawTicks);
+        if (!Number.isFinite(stateTicks) || stateTicks < 0) {
+            return 0;
+        }
+        const stateItem = playerState && getValue(playerState, "NowPlayingItem", "nowPlayingItem");
+        const stateItemId = Number(getValue(stateItem, "Id", "id") || 0);
+        const expected = Number(state.expectedItemId || getValue(state.room, "ItemId", "itemId") || 0);
+        if (expected > 0 && stateItemId > 0 && stateItemId !== expected) {
+            return 0;
+        }
+        const videoSeconds = Number(video.currentTime) || 0;
+        const stateSeconds = stateTicks / TICKS_PER_SECOND;
+        const playMethod = String(getValue(playState, "PlayMethod", "playMethod") || "");
+        const src = String(video.currentSrc || video.src || "");
+        const offset = stateSeconds - videoSeconds;
+        if ((playMethod === "Transcode" || playMethod === "DirectStream" || /^blob:/i.test(src)) && offset > 1.5) {
+            return offset;
+        }
+        return 0;
+    }
+
+    function getPlaybackPositionSeconds(video) {
+        if (!video) {
+            return 0;
+        }
+        const raw = Number(video.currentTime) || 0;
+        const offset = getPlaybackOffsetSeconds(video);
+        return Math.max(0, raw + offset);
+    }
+
+    function getPlaybackDurationSeconds(video) {
+        const playerState = getEmbyPlayerState();
+        const stateItem = playerState && getValue(playerState, "NowPlayingItem", "nowPlayingItem");
+        const runTimeTicks = Number(getValue(stateItem, "RunTimeTicks", "runTimeTicks") || 0);
+        if (runTimeTicks > 0) {
+            return runTimeTicks / TICKS_PER_SECOND;
+        }
+        return video && Number.isFinite(video.duration) ? video.duration : Infinity;
     }
 
     function getCommandTargetSeconds(command) {
@@ -1970,14 +2111,18 @@
         const startedAt = performance.now();
         let stableChecks = 0;
         let playbackApplied = false;
+        state.loadAlignmentActive = true;
         const alignAfterSourceSettles = function () {
             if (generation !== state.loadAlignmentGeneration || video !== state.video ||
                 !isCurrentMediaRequest(command) || !isExpectedMedia(video)) {
+                if (generation === state.loadAlignmentGeneration) {
+                    state.loadAlignmentActive = false;
+                }
                 return;
             }
 
             const targetSeconds = getCommandTargetSeconds(command);
-            const driftSeconds = targetSeconds - video.currentTime;
+            const driftSeconds = targetSeconds - getPlaybackPositionSeconds(video);
             if (video.readyState < 1 || Math.abs(driftSeconds) > .4) {
                 stableChecks = 0;
                 state.suppressUntil = performance.now() + 800;
@@ -1986,40 +2131,75 @@
                 stableChecks += 1;
             }
 
-            const startsInFuture = getValue(command, "State", "state") === "Playing" &&
+            const desiredState = getValue(command, "State", "state") || "Paused";
+            const startsInFuture = desiredState === "Playing" &&
                 Number(getValue(command, "ReferenceUnixMs", "referenceUnixMs") || 0) > serverNow();
             if (startsInFuture) {
-                if (!video.paused) { state.suppressUntil = performance.now() + 800; video.pause(); }
-            } else if (!playbackApplied && getValue(command, "State", "state") === "Playing") {
-                if (video.paused) {
+                if (!video.paused) {
                     state.suppressUntil = performance.now() + 800;
-                    const playPromise = video.play();
-                    if (playPromise && playPromise.catch) {
-                        playPromise.catch(function () {});
-                    }
+                    video.pause();
                 }
-            } else if (!playbackApplied && !video.paused) {
-                state.suppressUntil = performance.now() + 800;
-                video.pause();
-                restorePlaybackRate();
+            } else if (desiredState === "Playing") {
+                if (!playbackApplied && video.readyState >= 2) {
+                    if (video.paused) {
+                        state.suppressUntil = performance.now() + 800;
+                        const playPromise = video.play();
+                        if (playPromise && playPromise.catch) {
+                            playPromise.catch(function () {});
+                        }
+                    }
+                    playbackApplied = true;
+                }
+            } else {
+                // Keep enforcing pause throughout load alignment so Emby's automatic
+                // playbackManager.play() start cannot resume a Paused/Holding room.
+                if (!video.paused) {
+                    stableChecks = 0;
+                    state.suppressUntil = performance.now() + 800;
+                    video.pause();
+                    restorePlaybackRate();
+                }
+                if (video.readyState >= 2) {
+                    playbackApplied = true;
+                }
             }
-            if (!startsInFuture) { playbackApplied = true; }
 
-            if ((!playbackApplied || stableChecks < 4) && performance.now() - startedAt < 10000) {
+            if ((!playbackApplied || stableChecks < 4) && performance.now() - startedAt < 20000) {
                 window.setTimeout(alignAfterSourceSettles, 250);
+            } else if (generation === state.loadAlignmentGeneration) {
+                state.loadAlignmentActive = false;
             }
         };
         alignAfterSourceSettles();
     }
 
     function alignVideo(video, targetSeconds, force) {
-        const drift = targetSeconds - video.currentTime;
+        const currentSeconds = getPlaybackPositionSeconds(video);
+        const drift = targetSeconds - currentSeconds;
         if (force || Math.abs(drift * 1000) >= state.hardDriftMs) {
             try {
-                const clampedTarget = Math.max(0, Math.min(targetSeconds, Number.isFinite(video.duration) ? video.duration : targetSeconds));
+                const maxDuration = getPlaybackDurationSeconds(video);
+                const clampedTarget = Math.max(0, Math.min(targetSeconds, Number.isFinite(maxDuration) ? maxDuration : targetSeconds));
+                const now = performance.now();
+                state.programmaticSeekPending = true;
+                state.programmaticSeekStartedAt = now;
                 state.programmaticSeekTarget = clampedTarget;
-                state.programmaticSeekUntil = performance.now() + 1200;
-                video.currentTime = clampedTarget;
+                state.programmaticSeekUntil = now + 2500;
+                const offset = getPlaybackOffsetSeconds(video);
+                if (offset > 0) {
+                    const relativeTarget = clampedTarget - offset;
+                    const withinStreamWindow = relativeTarget >= 0 &&
+                        (!Number.isFinite(video.duration) || relativeTarget <= video.duration);
+                    if (withinStreamWindow) {
+                        video.currentTime = relativeTarget;
+                    } else if (state.playbackManager && typeof state.playbackManager.seek === "function") {
+                        state.playbackManager.seek(Math.round(clampedTarget * TICKS_PER_SECOND));
+                    } else {
+                        video.currentTime = Math.max(0, relativeTarget);
+                    }
+                } else {
+                    video.currentTime = clampedTarget;
+                }
             } catch (error) {
                 console.debug("[SyncPlay] Seek deferred", error);
             }
@@ -2027,7 +2207,7 @@
     }
 
     function nudgeVideo(video, targetSeconds) {
-        const driftMs = (targetSeconds - video.currentTime) * 1000;
+        const driftMs = (targetSeconds - getPlaybackPositionSeconds(video)) * 1000;
         if (Math.abs(driftMs) < state.softDriftMs || video.paused) {
             restorePlaybackRate();
             return;
@@ -2049,9 +2229,14 @@
     }
 
     function isExpectedProgrammaticSeek(video) {
-        return state.programmaticSeekTarget !== null &&
-            performance.now() < state.programmaticSeekUntil &&
-            Math.abs(video.currentTime - state.programmaticSeekTarget) < .75;
+        const now = performance.now();
+        if (!state.programmaticSeekPending || state.programmaticSeekTarget === null || now >= state.programmaticSeekUntil) {
+            return false;
+        }
+        if (now - state.programmaticSeekStartedAt < 400) {
+            return true;
+        }
+        return Math.abs(getPlaybackPositionSeconds(video) - state.programmaticSeekTarget) <= 2.5;
     }
 
     function beginLocalSeek(video) {
@@ -2065,6 +2250,7 @@
         state.localSeekDeadline = now + 15000;
         state.seekCommitUntil = now + 15000;
         state.loadAlignmentGeneration += 1;
+        state.loadAlignmentActive = false;
         state.pendingCommand = null;
         state.lastLoadCommand = null;
         state.loadCommandExpiresAt = 0;
@@ -2074,6 +2260,7 @@
     function finishLocalSeek(video) {
         if (!state.localSeekInProgress) {
             if (isExpectedProgrammaticSeek(video)) {
+                state.programmaticSeekPending = false;
                 state.programmaticSeekTarget = null;
                 state.programmaticSeekUntil = 0;
             }
@@ -2083,6 +2270,7 @@
         state.localSeekInProgress = false;
         state.localSeekDeadline = 0;
         state.seekCommitUntil = performance.now() + 5000;
+        state.programmaticSeekPending = false;
         state.programmaticSeekTarget = null;
         state.programmaticSeekUntil = 0;
         const token = state.memberToken;
@@ -2263,9 +2451,13 @@
         return state.video && (state.video.getAttribute("title") || document.title.replace(/\s*-\s*Emby.*$/i, ""));
     }
 
-    function getInviteCode() {
-        const match = window.location.hash.match(/(?:^#|[&#])syncplay=([0-9]{3})(?:$|[&#])/);
+    function parseInviteCode(hash) {
+        const match = String(hash || "").match(/(?:^#|[&#])syncplay=([0-9]{3})(?:$|[&#])/);
         return match ? match[1] : "";
+    }
+
+    function getInviteCode() {
+        return parseInviteCode(window.location && window.location.hash) || state.initialInviteCode || "";
     }
 
     async function handleInviteFragment() {
@@ -2282,7 +2474,9 @@
     }
 
     function clearInviteFragment() {
-        if (!getInviteCode()) {
+        const hadHashCode = Boolean(parseInviteCode(window.location && window.location.hash));
+        state.initialInviteCode = "";
+        if (!hadHashCode) {
             return;
         }
         history.replaceState(null, document.title, window.location.pathname + window.location.search);
@@ -2293,7 +2487,8 @@
     }
 
     function getBestRtt() {
-        return state.clockSamples.length ? Math.min.apply(null, state.clockSamples.map(function (sample) { return sample.rtt; })) : 0;
+        const measured = state.clockSamples.filter(function (sample) { return sample.rtt < 9000; });
+        return measured.length ? Math.min.apply(null, measured.map(function (sample) { return sample.rtt; })) : 0;
     }
 
     function createEventId() {

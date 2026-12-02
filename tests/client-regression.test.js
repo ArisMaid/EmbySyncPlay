@@ -82,6 +82,7 @@ test('create request uses current playback and always clears pending on success 
   const pending=[];let request,joined,started=0,error;
   const c=context(['createRoom'],{state:{video:{currentTime:12,paused:true}},TICKS_PER_SECOND:10000000,
     setActionPending:(s,v)=>pending.push(v),setPanelMessage:()=>{},
+    getPlaybackPositionSeconds:v=>v.currentTime,recordResponseClockSample:()=>{},
     apiRequest:async (...args)=>{request=args;return {MemberToken:'new'};},
     applyJoinResult:r=>joined=r,startRealtime:()=>started++,showError:e=>error=e});
   await c.createRoom({});
@@ -98,6 +99,7 @@ test('regression: old video cannot report new media ready', async () => {
   const c = context(['sendMediaReady','getEventItemId','isVideoReady','isExpectedMedia'], {
     state: {memberToken:'t', mediaEpoch:2, expectedItemId:200, room:{ItemId:200,MediaTransitionState:'LoadingMembers'}},
     getCurrentItemId: () => 100, isAwaitingMediaReady: () => true,
+    getPlaybackPositionSeconds: v => v.currentTime,
     getBestRtt: () => 0, TICKS_PER_SECOND:10000000,
     sendEvent: (type,payload) => {sent = payload; return Promise.resolve(true);}
   });
@@ -123,7 +125,7 @@ test('regression: load alignment preserves local pause', () => {
   const video = {currentTime:10,readyState:4,paused:false,play(){this.paused=false;return Promise.resolve();}};
   const c = context(['scheduleLoadAlignment'], {
     state:{video,loadAlignmentGeneration:0},window:{setTimeout: fn => queue.push(fn)},
-    getCommandTargetSeconds: () => 10,
+    getCommandTargetSeconds: () => 10, getPlaybackPositionSeconds: v => v.currentTime,
     isCurrentMediaRequest:()=>true,isExpectedMedia:()=>true,serverNow:()=>10000,
   });
   c.scheduleLoadAlignment(video,{State:'Playing'});

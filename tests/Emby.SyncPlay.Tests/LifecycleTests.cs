@@ -135,6 +135,117 @@ namespace Emby.SyncPlay.Tests
         }
 
         [Fact]
+        public async Task HeartbeatCompensatesOneWayDelayOnlyWhilePlaying()
+        {
+            var f = new Fixture();
+            var host = f.Create();
+            f.Clock.Now = f.Clock.Now.AddSeconds(1);
+            var expectedTicks = f.Rooms.GetStatus("host").Room.PositionTicks;
+            var heartbeat = State(host, 1);
+            heartbeat.RoundTripTimeMs = 200;
+            heartbeat.PositionTicks = expectedTicks - TimeSpan.FromMilliseconds(100).Ticks;
+            f.Sink.Sent.Clear();
+
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", heartbeat, Ct));
+            Assert.Equal(0, Assert.Single(f.Rooms.GetStatus("host").Room.Members).DriftMs);
+            Assert.DoesNotContain(f.Sink.Sent.Select(x => x.Data).OfType<SyncPlayCommand>(),
+                command => command.Kind == "Nudge" || command.Kind == "Correct");
+
+            heartbeat.ClientSequence++;
+            heartbeat.PositionTicks -= TimeSpan.FromMilliseconds(200).Ticks;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", heartbeat, Ct));
+            Assert.Equal(-200, Assert.Single(f.Rooms.GetStatus("host").Room.Members).DriftMs);
+            var nudge = Assert.Single(f.Sink.Sent.Select(x => x.Data).OfType<SyncPlayCommand>());
+            Assert.Equal("Nudge", nudge.Kind);
+
+            var pause = State(host, 1);
+            pause.Kind = "Pause";
+            pause.PositionTicks = expectedTicks;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayControl", pause, Ct));
+            heartbeat.ClientSequence++;
+            heartbeat.PositionTicks = expectedTicks;
+            heartbeat.IsPaused = true;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", heartbeat, Ct));
+            Assert.Equal(0, Assert.Single(f.Rooms.GetStatus("host").Room.Members).DriftMs);
+        }
+
+        [Fact]
+        public async Task HoldingWaitsForAnActiveReadyMemberAfterEveryoneTimesOut()
+        {
+            var f = new Fixture();
+            var host = f.Create();
+            var guest = await f.Rooms.JoinRoomAsync(host.Room.Code, User("guest"), Ct);
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", State(guest, 1, true), Ct));
+            var held = f.Rooms.GetStatus("host").Room;
+            Assert.Equal("Holding", held.State);
+            f.Sink.Sent.Clear();
+
+            f.Clock.Now = f.Clock.Now.AddSeconds(new PluginConfiguration().ReconnectGraceSeconds + 1);
+            await f.Rooms.ProcessMediaTransitionTimeoutsAsync(Ct);
+            var timedOut = f.Rooms.GetStatus("host").Room;
+            Assert.All(timedOut.Members, member => Assert.False(member.IsActive));
+            Assert.Equal("Holding", timedOut.State);
+            Assert.Equal(held.PositionTicks, timedOut.PositionTicks);
+
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", State(host, 1), Ct));
+            var resumed = f.Rooms.GetStatus("host").Room;
+            Assert.True(resumed.IsCurrentMemberActive);
+            Assert.Equal("Playing", resumed.State);
+            var resume = Assert.Single(f.Sink.Sent.Select(x => x.Data).OfType<SyncPlayCommand>());
+            Assert.Equal("Resume", resume.Kind);
+        }
+
+        [Fact]
+        public async Task SeekWhileBufferingKeepsHoldingAndResumesFromTheNewPosition()
+        {
+            var f = new Fixture();
+            var host = f.Rooms.CreateRoom(User("host"), 42, "Media", 0, true, null);
+            var guest = await f.Rooms.JoinRoomAsync(host.Room.Code, User("guest"), Ct);
+            var hostHeartbeat = State(host, 1);
+            hostHeartbeat.IsPaused = true;
+            hostHeartbeat.RoundTripTimeMs = 200;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", hostHeartbeat, Ct));
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", State(guest, 1, true), Ct));
+            var held = f.Rooms.GetStatus("host").Room;
+            Assert.Equal("Holding", held.State);
+            f.Sink.Sent.Clear();
+            f.Clock.Now = f.Clock.Now.AddMilliseconds(250);
+
+            var seek = State(host, 1);
+            seek.Kind = "Seek";
+            seek.PositionTicks = TimeSpan.FromSeconds(10).Ticks;
+            seek.ClientUnixMs = f.Clock.UnixTimeMilliseconds - 100;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayControl", seek, Ct));
+
+            var afterSeek = f.Rooms.GetStatus("host").Room;
+            Assert.Equal("Holding", afterSeek.State);
+            Assert.Equal(seek.PositionTicks, afterSeek.PositionTicks);
+            Assert.Equal(held.Revision + 1, afterSeek.Revision);
+            Assert.Equal(f.Clock.UnixTimeMilliseconds, afterSeek.ReferenceUnixMs);
+            var guestMessages = f.Sink.Sent.Where(x => x.Session == "guest").Select(x => x.Data).ToArray();
+            var command = Assert.Single(guestMessages.OfType<SyncPlayCommand>());
+            Assert.Equal("Seek", command.Kind);
+            Assert.Equal("Holding", command.State);
+            Assert.Equal(seek.PositionTicks, command.PositionTicks);
+            Assert.Equal(afterSeek.ReferenceUnixMs, command.ReferenceUnixMs);
+            Assert.Equal(afterSeek.Revision, command.RoomRevision);
+            var state = Assert.Single(guestMessages.OfType<RoomDto>());
+            Assert.Equal("Holding", state.State);
+            Assert.Equal(afterSeek.Revision, state.Revision);
+
+            f.Clock.Now = f.Clock.Now.AddMilliseconds(250);
+            var ready = State(guest, 2);
+            ready.PositionTicks = seek.PositionTicks;
+            Assert.True(await f.Rooms.ProcessSocketMessageAsync("SyncPlayHeartbeat", ready, Ct));
+            var resumed = f.Rooms.GetStatus("host").Room;
+            Assert.Equal("Playing", resumed.State);
+            Assert.Equal(seek.PositionTicks, resumed.PositionTicks);
+            var resume = Assert.Single(f.Sink.Sent.Where(x => x.Session == "guest").Select(x => x.Data)
+                .OfType<SyncPlayCommand>(), x => x.Kind == "Resume");
+            Assert.Equal(seek.PositionTicks, resume.PositionTicks);
+        }
+
+        [Fact]
         public async Task PushesCarryOnlyTheirRecipientsMembershipToken()
         {
             var f = new Fixture();
