@@ -341,3 +341,24 @@ test('join calibrates initial clock offset, creator media switch avoids self-rel
     assert.equal(closeCall.method, 'POST');
     assert.equal(closeCall.data.MemberToken, 'tok-join');
 });
+
+test('directional control suppression blocks echo without swallowing opposite user action', async () => {
+    const f = fixture(), c = f.client;
+    const sent = [];
+    c.state.activeParticipant = true;
+    c.state.room.State = 'Playing';
+    c.state.apiClient = {
+        getUrl: p => p,
+        ajax: async opts => { sent.push(JSON.parse(opts.data)); return { Accepted: true, Room: c.state.room }; }
+    };
+    c.executeCommand(f.video, f.command({ Kind: 'Hold', State: 'Holding' }));
+    await f.advance(200);
+    c.executeCommand(f.video, f.command({ Kind: 'Resume', State: 'Playing' }));
+    await f.advance(100);
+    // Echo Play is suppressed, while stale Hold suppression is cleared so immediate user Pause goes through.
+    assert.equal(await c.sendControl('Play'), false);
+    f.video.paused = true;
+    assert.equal(await c.sendControl('Pause'), true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].Data.Kind, 'Pause');
+});

@@ -21,6 +21,7 @@ Status: implemented
   - 统一使用 `getEmbyPlayerState()`、`getPlaybackOffsetSeconds(video)`、`getPlaybackPositionSeconds(video)` 与 `getPlaybackDurationSeconds(video)`，基于标准 Emby API DTO 字段 `PlayState.PositionTicks`（恒为 Ticks）与 `PlayMethod` 识别转码/偏移流；存在偏移且目标超出当前可 seek 窗口时委托 `playbackManager.seek(ticks)`，无偏移时保持 `<video>.currentTime` 低延迟直调。
 - **同步状态机与抑制窗修正**：
   - `reconcileRoomPlayback` 按 `mediaEpoch:revision:state` 记录暂停对齐标识 `lastPausedAlignKey`，同一修订下已暂停时不再每 250ms 重复执行 `Pause`/`Hold` 续命 `suppressUntil`。
+  - 控制回声抑制按方向隔离为 `suppressPlayUntil` 与 `suppressPauseUntil`，且执行 `Play`/`Resume` 时清空残留的 `suppressPauseUntil`（反之亦然），避免切集 `Hold -> Resume` 后紧接着的真实用户暂停被上一次 `Hold` 窗口误吞。
   - `scheduleLoadAlignment` 仅在 `readyState >= 2` 后才标记 `playbackApplied`，在 `Paused`/`Holding` 对齐及初始加载窗口内持续拦截 Emby 自动起播并阻断误发 `Play`；加载命令有效期与对齐超时均放宽至 20 秒以适配 STRM 慢首帧。
   - `alignVideo` 标记 `programmaticSeekPending`、`programmaticSeekStartedAt`（400ms 初始 `seeking` 窗口）与 2500ms 有效窗，放宽关键帧容差至 2.5s，并在 `seeked` 时精确消费，阻断 Seek 回声。
   - `joinRoom`/`createRoom`/`refreshStatus` 立即按往返时间与 `Room.ServerUnixMs` 采样校时；`applyJoinResult` 在无样本时先写入高 RTT 预估值（`9999`），由真实测得 RTT 样本自动取代且不污染 `getBestRtt()`。
@@ -44,12 +45,16 @@ Status: implemented
 ## Verification
 
 - `C:\Users\tendo\.dotnet\dotnet.exe test tests/Emby.SyncPlay.Tests/Emby.SyncPlay.Tests.csproj -c Release --no-restore --nologo`：42/42 通过，0 警告，新增高 RTT 心跳漂移补偿、全员超时防空跑、缓冲中 Seek 保持 Holding 及 `POST`/`DELETE` 关闭房间 4 项定向测试。
-- `node --test tests/client-lifecycle.test.js tests/client-observer.test.js tests/client-regression.test.js`：64/64 通过，覆盖真实 Emby `getPlayerInfo()` + HLS `blob:` 识别、转码偏移与 `playbackManager.seek`、暂停态防锁死、暂停房防自动起播、关键帧防 Seek 回声、入房首跳校时、房主不自启重播与 `POST /Close`。
-- `node --check` 检查 `src/Emby.SyncPlay/Web/client.js`、`config.js` 与 `docker/syncplay-loader.js` 全部通过；`tests/build-failure.test.ps1` 通过。
-- 独立生产脚本 VM 复现脚本（5 项缺陷场景）全部通过验证。
+- `node --test tests/client-lifecycle.test.js tests/client-observer.test.js tests/client-regression.test.js`：65/65 通过，覆盖真实 Emby `getPlayerInfo()` + HLS `blob:` 识别、转码偏移与 `playbackManager.seek`、暂停态防锁死、暂停房防自动起播、关键帧防 Seek 回声、入房首跳校时、房主不自启重播、方向性回声抑制与 `POST /Close`。
+- `node --check` 检查 `src/Emby.SyncPlay/Web/client.js`、`config.js` 与 `docker/syncplay-loader.js` 全部通过；`scripts/enable-web-loader.sh` 规范为无 BOM LF；`tests/build-failure.test.ps1` 通过。
+- **真实 `amilys/embyserver:4.9.3.0` 容器双浏览器端到端实机验收**（两个隔离 Chromium 上下文登录真实 `host`/`guest` 账号，使用 4 集真实番剧媒体与真实 `playbackmanager.js`）：
+  - **WebSocket + HTTP 套件（11/11 通过）**：空房建房/加入等待、开播自动同步（差 8ms）、同步暂停（差 0ms）、暂停态拖动至 180s（180s vs 180s）、暂停态恢复（差 6ms）、播放中拖动至 360s（+2.5s 稳定无回声）、房主切集 `7 -> 8`（差 4ms）、加入暂停房 120s（+3s 保持双端暂停不被自动起播反杀）、`POST /emby/SyncPlay/Rooms/{Code}/Close` 返回 HTTP 200 并清空双端状态。
+  - **HTTP-only 无 WebSocket 套件（11/11 通过，0 控制台错误）**：拦截 `/embywebsocket` 模拟反代降级，全流程 11 项均通过（开播差 19ms、暂停差 0ms、360s 拖动稳定差 2ms、切集差 2ms、暂停房重入双端 120s 保持暂停、`POST /Close` 返回 200）。
+  - **强制 ffmpeg 转码 HLS `blob:` 套件（通过）**：房主直连在 180s 建房，观众强制 `PlayMethod=Transcode`（`blob:http://127.0.0.1:18096/...`）加入自动对齐（+3s 差 82ms）、同步暂停、房主拖动至 360s 转码端精确同步至 360s。
+  - 实机验收暴露出切集 `Hold -> Resume` 后残留 `suppressPauseUntil` 拦截用户立刻暂停的问题，改为方向性隔离抑制并在反向指令时清空旧窗口后复测通过。
 
 ## Consequences
 
-- 真实 Emby Web 常见的 HLS（`blob:`）、转码偏移、STRM 外链、高延迟公网与反向代理部署的核心阻断与同步偏差缺陷在代码和行为测试层面均已闭环；无需改动版本号或引入新依赖。
-- 仍存在验证边界：本机当前未启动 Docker Desktop 守护进程，未拉起 `amilys/embyserver:4.9.3.0` 容器或部署至用户 NAS 进行真实双浏览器实机验收；实际 Emby 版本升级或不同反向代理下的 `getPlayerState().PlayState.PositionTicks` 刷新频率仍需实机部署后确认。
+- 真实 Emby Web 常见的 HLS（`blob:`）、转码、直连、无 WebSocket 反代降级及切集/暂停房场景均已通过真实 `amilys/embyserver:4.9.3.0` 双浏览器实机端到端验收；无需新增第三方依赖。
+- 仍存在边界：本地实机容器为低延迟回环环境且未操作用户 NAS，实际外网 STRM 302 链路的延迟与 NAS 代理配置仍以线上实际部署表现为准。
 - 本篇与[同步成员生命周期与单一状态处理](2026-11-03-sync-lifecycle.md)互为补充演进关系，保留原笔记不归档。

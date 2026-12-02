@@ -33,6 +33,8 @@
         video: null,
         videoCleanup: null,
         suppressUntil: 0,
+        suppressPlayUntil: 0,
+        suppressPauseUntil: 0,
         drawerOpen: false,
         activeDrawerClass: null,
         activeDrawerElement: null,
@@ -1187,6 +1189,8 @@
         state.programmaticSeekUntil = 0;
         state.programmaticSeekPending = false;
         state.programmaticSeekStartedAt = 0;
+        state.suppressPlayUntil = 0;
+        state.suppressPauseUntil = 0;
         state.lastPausedAlignKey = null;
         window.clearInterval(state.transitionTicker);
         state.transitionTicker = null;
@@ -1323,13 +1327,18 @@
             (state.loadAlignmentActive || (!state.activeParticipant && isLoadingNewMedia())) &&
             (roomState === "Paused" || roomState === "Holding");
         if (blockedPausedAutoPlay && video && isExpectedMedia(video)) {
-            state.suppressUntil = performance.now() + 800;
+            state.suppressPauseUntil = performance.now() + 800;
             video.pause();
             restorePlaybackRate();
             return Promise.resolve(false);
         }
+        const now = performance.now();
+        const suppressedControl = !force && (
+            (kind === "Play" && now < state.suppressPlayUntil) ||
+            (kind === "Pause" && now < state.suppressPauseUntil)
+        );
         if (!state.memberToken || !video || !isExpectedMedia(video) || mediaLoadBlocked || blockedPausedAutoPlay ||
-            (!force && performance.now() < state.suppressUntil)) {
+            suppressedControl) {
             return Promise.resolve(false);
         }
         state.localControlUntil = Math.max(state.localControlUntil, performance.now() + 3500);
@@ -1879,6 +1888,8 @@
         if (kind === "Load") {
             scheduleLoadAlignment(video, command);
         } else if (kind === "Pause" || kind === "Hold") {
+            state.suppressPauseUntil = performance.now() + 800;
+            state.suppressPlayUntil = 0;
             if (getValue(command, "Reason", "reason") === "MediaSwitch") {
                 state.activeParticipant = false;
             }
@@ -1889,6 +1900,8 @@
                 window.setTimeout(function () { sendMediaReady(video); }, 100);
             }
         } else if (kind === "Play" || kind === "Resume") {
+            state.suppressPlayUntil = performance.now() + 800;
+            state.suppressPauseUntil = 0;
             state.mediaSwitchLoading = false;
             state.activeParticipant = true;
             alignVideo(video, targetSeconds, true);
@@ -1900,6 +1913,7 @@
             alignVideo(video, targetSeconds, true);
             restorePlaybackRate();
             if (kind === "Seek" && (roomState === "Paused" || roomState === "Holding") && !video.paused) {
+                state.suppressPauseUntil = performance.now() + 800;
                 video.pause();
             }
         } else if (kind === "Nudge") {
@@ -2137,12 +2151,14 @@
             if (startsInFuture) {
                 if (!video.paused) {
                     state.suppressUntil = performance.now() + 800;
+                    state.suppressPauseUntil = performance.now() + 800;
                     video.pause();
                 }
             } else if (desiredState === "Playing") {
                 if (!playbackApplied && video.readyState >= 2) {
                     if (video.paused) {
                         state.suppressUntil = performance.now() + 800;
+                        state.suppressPlayUntil = performance.now() + 800;
                         const playPromise = video.play();
                         if (playPromise && playPromise.catch) {
                             playPromise.catch(function () {});
@@ -2156,6 +2172,7 @@
                 if (!video.paused) {
                     stableChecks = 0;
                     state.suppressUntil = performance.now() + 800;
+                    state.suppressPauseUntil = performance.now() + 800;
                     video.pause();
                     restorePlaybackRate();
                 }
